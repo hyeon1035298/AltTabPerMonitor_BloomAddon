@@ -106,9 +106,11 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <winrt/Windows.Data.Json.h>
@@ -326,18 +328,63 @@ std::optional<std::wstring> ReadUtf8File(const std::wstring& path, DWORD maxByte
     return text;
 }
 
-AccentPair WindowsAccent() {
+std::optional<AccentPair> AskWindowsAccent() {
     try {
         using winrt::Windows::UI::ViewManagement::UIColorType;
         winrt::Windows::UI::ViewManagement::UISettings ui;
         auto argb = [](winrt::Windows::UI::Color c) {
             return static_cast<uint32_t>(c.A) << 24 | c.R << 16 | c.G << 8 | c.B;
         };
-        return {argb(ui.GetColorValue(UIColorType::AccentLight2)),
-                argb(ui.GetColorValue(UIColorType::AccentDark1))};
+        return AccentPair{argb(ui.GetColorValue(UIColorType::AccentLight2)),
+                          argb(ui.GetColorValue(UIColorType::AccentDark1))};
     } catch (...) {
-        return {kDark.accent, kLight.accent};
+        return std::nullopt;
     }
+}
+
+// The shades Windows keeps of its accent, as a stamp of it: they change when the accent does.
+struct AccentStamp {
+    BYTE bytes[64];
+    DWORD size = 0;  // 0: not there to read
+    bool operator==(const AccentStamp& o) const {
+        return size == o.size && memcmp(bytes, o.bytes, size) == 0;
+    }
+};
+
+AccentStamp ReadAccentStamp() {
+    AccentStamp stamp;
+    DWORD size = sizeof(stamp.bytes);
+    if (RegGetValueW(HKEY_CURRENT_USER,
+                     L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Accent",
+                     L"AccentPalette", RRF_RT_REG_BINARY, nullptr, stamp.bytes,
+                     &size) == ERROR_SUCCESS) {
+        stamp.size = size;
+    }
+    return stamp;
+}
+
+// How long an answer of Windows' stands while its stamp stays the same: with the stamp
+// there to read this only catches a change the stamp would not show, without it this is
+// all that asks again.
+constexpr ULONGLONG kWindowsAccentMs = 10 * 60 * 1000, kWindowsAccentBlindMs = 30 * 1000;
+
+// The Windows accent, on the switcher's thread. Asking Windows makes a UISettings, a WinRT
+// object, so the answer is kept and asked for again only once the stamp changed or the
+// time above passed; a failed answer is not kept.
+AccentPair WindowsAccent() {
+    static std::optional<AccentPair> known;
+    static AccentStamp seen;
+    static ULONGLONG askedAt = 0;
+    AccentStamp stamp = ReadAccentStamp();
+    ULONGLONG now = GetTickCount64();
+    if (known && stamp == seen &&
+        now - askedAt < (stamp.size ? kWindowsAccentMs : kWindowsAccentBlindMs)) {
+        return *known;
+    }
+    known = AskWindowsAccent();
+    seen = stamp;
+    askedAt = now;
+    return known.value_or(AccentPair{kDark.accent, kLight.accent});
 }
 
 AccentPair ReadAccent(const std::wstring& path) {
@@ -357,11 +404,13 @@ AccentPair ReadAccent(const std::wstring& path) {
 
 // The accent for one opening, on the switcher's thread. Bloom's file is read again only
 // when its time changed, so a color picked in Bloom shows from the next Alt+Tab on; all
-// that is kept between openings is the two colors and the file's time.
+// that is kept between openings is the file's path and time, the two colors, and Windows'
+// own accent with its stamp (WindowsAccent).
 AccentPair CurrentAccent() {
     static FILETIME seen{};
     static AccentPair accent{kDark.accent, kLight.accent};
-    std::wstring path = BloomSettingsPath();
+    static std::wstring path;  // asked of the shell once; empty while that failed
+    if (path.empty()) path = BloomSettingsPath();
     WIN32_FILE_ATTRIBUTE_DATA data{};
     if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &data)) {
         seen = {};
@@ -531,9 +580,7 @@ constexpr GUID kAppUserModelKeys = {
 constexpr PROPERTYKEY kRelaunchIconResource{kAppUserModelKeys, 3};
 constexpr PROPERTYKEY kAppUserModelId{kAppUserModelKeys, 5};
 
-std::wstring WindowProperty(HWND w, const PROPERTYKEY& key) {
-    com_ptr<IPropertyStore> store;
-    if (FAILED(SHGetPropertyStoreForWindow(w, IID_PPV_ARGS(store.put())))) return {};
+std::wstring StoreString(IPropertyStore* store, const PROPERTYKEY& key) {
     PROPVARIANT v;
     PropVariantInit(&v);
     std::wstring result;
@@ -543,6 +590,18 @@ std::wstring WindowProperty(HWND w, const PROPERTYKEY& key) {
     PropVariantClear(&v);
     return result;
 }
+
+// What a window's icon is looked up by, read once per window in an opening and only as
+// far as a lookup got: the second size a preview draws of a window (its title's icon
+// beside the one in a box without a thumbnail) asks the shell and the window's process
+// nothing again. The window's own icon is not in here: its handle is the program's to
+// replace at any time, so that one is asked for each time.
+struct IconSource {
+    bool keys = false, app = false, program = false;  // which of the three are read
+    std::wstring relaunch;  // keys: the icon the window names for the taskbar
+    std::wstring aumid;     // keys, then app: its app id, a framed app's from its frame
+    std::wstring exe;       // program: its process's path
+};
 
 std::wstring ProcessPath(DWORD pid) {
     HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
@@ -683,10 +742,12 @@ com_ptr<ID2D1PathGeometry> Squircle(ID2D1Factory* factory, D2D1_RECT_F r, float 
 }
 
 // Everything the switcher draws with exists only while it is open: the window, the
-// Direct2D software target, the text and imaging factories and the icons are made on
-// Alt+Tab and let go when it closes. Nothing is kept between openings and no timer runs
-// while it is closed. The target draws on the CPU, so no graphics device is made; the
-// previews are DWM thumbnails, which DWM draws, so they cost the process only a handle.
+// Direct2D software target, the text and imaging factories, the icons, the corner shapes,
+// the close button's bitmap and the thread's buffered painting (whose buffer is as large
+// as the panel) are made on Alt+Tab and let go when it closes. Nothing is kept between
+// openings and no timer runs while it is closed. The target draws on the CPU, so no
+// graphics device is made; the previews are DWM thumbnails, which DWM draws, so they cost
+// the process only a handle.
 class Switcher {
    public:
     void Start(bool back, bool win);
@@ -718,6 +779,9 @@ class Switcher {
     void Paint();
     void Draw();
     void DrawIcon(ID2D1Bitmap* bitmap, D2D1_RECT_F dest);
+    ID2D1PathGeometry* ShapeFor(float width, float height, float radius);
+    void FillShape(const D2D1_RECT_F& r, float radius, ID2D1Brush* brush);
+    void StrokeShape(const D2D1_RECT_F& r, float radius, ID2D1Brush* brush, float width);
     void DrawPreview(size_t cell, ID2D1SolidColorBrush* brush);
     D2D1_RECT_F PreviewBox(const D2D1_RECT_F& cell) const;
     int HitTest(POINT pt) const;
@@ -747,6 +811,14 @@ class Switcher {
     // while the mouse is on it.
     HWND button_ = nullptr;
     bool buttonHot_ = false;
+    // What the button is drawn on, made on the first hover and kept for the opening: a
+    // memory DC with a square bitmap of buttonSize_ pixels selected into it.
+    HDC buttonDc_ = nullptr;
+    HBITMAP buttonDib_ = nullptr;
+    HGDIOBJ buttonOld_ = nullptr;  // the DC's own bitmap, put back before the DC goes
+    int buttonSize_ = 0;
+    // The thread's buffered painting is on for this opening (Open), to be let go by Close.
+    bool buffered_ = false;
     // Windows asked to close and not gone yet, and since when.
     std::vector<HWND> closing_;
     ULONGLONG closingSince_ = 0;
@@ -774,6 +846,14 @@ class Switcher {
     com_ptr<IWICImagingFactory> wic_;
     // One opening's icons by source, so windows of one program share theirs.
     std::unordered_map<std::wstring, com_ptr<ID2D1Bitmap>> icons_;
+    // One opening's windows by what their icons are looked up by (IconFor).
+    std::unordered_map<HWND, IconSource> sources_;
+    // One opening's corner shapes by size, each made at the origin (ShapeFor).
+    struct Shape {
+        float width, height, radius;
+        com_ptr<ID2D1PathGeometry> path;
+    };
+    std::vector<Shape> shapes_;
 };
 
 // Thread messages from the hook thread to the switcher's thread.
@@ -888,6 +968,8 @@ void Switcher::Free() {
     DropThumbnails();
     for (auto& e : entries_) e.icon = e.big = nullptr;
     icons_.clear();
+    sources_.clear();
+    std::vector<Shape>().swap(shapes_);
     round_ = nullptr;
     context_ = nullptr;
     target_ = nullptr;
@@ -896,6 +978,18 @@ void Switcher::Free() {
     font_ = nullptr;
     dwrite_ = nullptr;
     wic_ = nullptr;
+    // The close button's bitmap, after the target that drew on it.
+    if (buttonDc_) {
+        if (buttonDib_) {
+            SelectObject(buttonDc_, buttonOld_);
+            DeleteObject(buttonDib_);
+        }
+        DeleteDC(buttonDc_);
+    }
+    buttonDc_ = nullptr;
+    buttonDib_ = nullptr;
+    buttonOld_ = nullptr;
+    buttonSize_ = 0;
 }
 
 // Both check that the panel is still there: a shell call before them (IconFor) may have
@@ -962,17 +1056,41 @@ com_ptr<ID2D1Bitmap> Switcher::IconFor(HWND w, float dips) {
         });
     };
 
-    // An icon the window names for the taskbar (web apps, apps that host others).
-    if (auto location = WindowProperty(w, kRelaunchIconResource); !location.empty()) {
-        if (auto bitmap = fromLocation(location)) return bitmap;
+    // What an earlier size's lookup read of this window. The copy is what is worked on
+    // and put back: a shell call below may let a message close the panel, which empties
+    // sources_, and nothing read after that belongs to the next opening.
+    HWND panel = hwnd_;
+    IconSource source;
+    if (auto it = sources_.find(w); it != sources_.end()) source = it->second;
+    auto keep = [&] {
+        if (hwnd_ && hwnd_ == panel) sources_[w] = source;
+    };
+
+    // An icon the window names for the taskbar (web apps, apps that host others). Both of
+    // the shell's keys come from one opening of the window's store.
+    if (!source.keys) {
+        com_ptr<IPropertyStore> store;
+        if (SUCCEEDED(SHGetPropertyStoreForWindow(w, IID_PPV_ARGS(store.put())))) {
+            source.relaunch = StoreString(store.get(), kRelaunchIconResource);
+            source.aumid = StoreString(store.get(), kAppUserModelId);
+        }
+        source.keys = true;
+        keep();
     }
-    // A packaged app: its logo from the Apps folder.
-    wchar_t name[64];
-    std::wstring aumid;
-    if (GetClassNameW(w, name, ARRAYSIZE(name)) && Is(name, L"ApplicationFrameWindow")) {
-        aumid = FramedAppId(w);
+    if (!source.relaunch.empty()) {
+        if (auto bitmap = fromLocation(source.relaunch)) return bitmap;
     }
-    if (aumid.empty()) aumid = WindowProperty(w, kAppUserModelId);
+    // A packaged app: its logo from the Apps folder. A framed app's id comes from its
+    // frame, before the one the window's store gave.
+    if (!source.app) {
+        wchar_t name[64];
+        if (GetClassNameW(w, name, ARRAYSIZE(name)) && Is(name, L"ApplicationFrameWindow")) {
+            if (auto framed = FramedAppId(w); !framed.empty()) source.aumid = std::move(framed);
+        }
+        source.app = true;
+        keep();
+    }
+    const std::wstring& aumid = source.aumid;
     if (!aumid.empty() && aumid.find(L'!') != std::wstring::npos) {
         auto bitmap = shared(L"app:" + aumid, [&] {
             com_ptr<ID2D1Bitmap> result;
@@ -991,9 +1109,14 @@ com_ptr<ID2D1Bitmap> Switcher::IconFor(HWND w, float dips) {
     }
     // The window's own icon when it is big enough, else its program's at the right size.
     HICON own = WindowIcon(w);
-    DWORD pid = 0;
-    GetWindowThreadProcessId(w, &pid);
-    std::wstring exe = ProcessPath(pid);
+    if (!source.program) {
+        DWORD pid = 0;
+        GetWindowThreadProcessId(w, &pid);
+        source.exe = ProcessPath(pid);
+        source.program = true;
+        keep();
+    }
+    const std::wstring& exe = source.exe;
     if (!exe.empty() && !IsHostProcess(exe) && (!own || IconWidth(own) < px)) {
         if (auto bitmap = fromLocation(exe + L",0")) return bitmap;
     }
@@ -1223,6 +1346,36 @@ void Switcher::DrawIcon(ID2D1Bitmap* bitmap, D2D1_RECT_F dest) {
     }
 }
 
+// The corner shape (Squircle) of a size, made once in an opening: a frame draws the panel,
+// the chosen cell, its ring and each box without a thumbnail, and every frame after the
+// first draws the same few sizes again. Null when it cannot be made.
+ID2D1PathGeometry* Switcher::ShapeFor(float width, float height, float radius) {
+    for (const Shape& s : shapes_) {
+        if (s.width == width && s.height == height && s.radius == radius) return s.path.get();
+    }
+    com_ptr<ID2D1PathGeometry> path = Squircle(d2d_.get(), {0, 0, width, height}, radius);
+    if (!path) return nullptr;
+    shapes_.push_back({width, height, radius, path});
+    return path.get();  // held by shapes_ until the opening ends
+}
+
+// The shape is at the origin, so it is drawn through a move to where r is.
+void Switcher::FillShape(const D2D1_RECT_F& r, float radius, ID2D1Brush* brush) {
+    ID2D1PathGeometry* shape = ShapeFor(r.right - r.left, r.bottom - r.top, radius);
+    if (!shape) return;
+    target_->SetTransform(D2D1::Matrix3x2F::Translation(r.left, r.top));
+    target_->FillGeometry(shape, brush);
+    target_->SetTransform(D2D1::Matrix3x2F::Identity());
+}
+
+void Switcher::StrokeShape(const D2D1_RECT_F& r, float radius, ID2D1Brush* brush, float width) {
+    ID2D1PathGeometry* shape = ShapeFor(r.right - r.left, r.bottom - r.top, radius);
+    if (!shape) return;
+    target_->SetTransform(D2D1::Matrix3x2F::Translation(r.left, r.top));
+    target_->DrawGeometry(shape, brush, width);
+    target_->SetTransform(D2D1::Matrix3x2F::Identity());
+}
+
 // A preview cell: DWM puts the thumbnail in the box; this draws the title above it, and
 // the app's icon on a plate where the window gives no thumbnail.
 void Switcher::DrawPreview(size_t i, ID2D1SolidColorBrush* brush) {
@@ -1231,10 +1384,8 @@ void Switcher::DrawPreview(size_t i, ID2D1SolidColorBrush* brush) {
     Entry& e = entries_[index];
     D2D1_RECT_F box = PreviewBox(cell);
     if (i >= thumbnails_.size() || !thumbnails_[i].id) {
-        if (auto shape = Squircle(d2d_.get(), box, kRadius)) {
-            brush->SetColor(Color(look_.hover));
-            target_->FillGeometry(shape.get(), brush);
-        }
+        brush->SetColor(Color(look_.hover));
+        FillShape(box, kRadius, brush);
         float x = (box.left + box.right - kFallbackIcon) / 2;
         float y = (box.top + box.bottom - kFallbackIcon) / 2;
         DrawIcon(e.big.get(), {x, y, x + kFallbackIcon, y + kFallbackIcon});
@@ -1268,14 +1419,14 @@ void Switcher::Draw() {
     target_->CreateSolidColorBrush(Color(look_.text), brush.put());
     // The panel: G2 corners concentric with the cells' (their radius plus the padding),
     // Bloom's window color and its hairline.
-    if (auto panel = Squircle(d2d_.get(), {0.5f, 0.5f, width_ - 0.5f, height_ - 0.5f},
-                              kRadius + kPanelPad)) {
+    {
+        D2D1_RECT_F panel{0.5f, 0.5f, width_ - 0.5f, height_ - 0.5f};
         uint32_t alpha = glass_ ? kGlassAlpha : 0xFF;
         brush->SetColor(Color((look_.solid & 0x00FFFFFF) | (alpha << 24)));
-        target_->FillGeometry(panel.get(), brush.get());
+        FillShape(panel, kRadius + kPanelPad, brush.get());
         COLORREF c = look_.border;
         brush->SetColor(Color(0xFF000000u | GetRValue(c) << 16 | GetGValue(c) << 8 | GetBValue(c)));
-        target_->DrawGeometry(panel.get(), brush.get(), 1.f);
+        StrokeShape(panel, kRadius + kPanelPad, brush.get(), 1.f);
     }
     float icon = static_cast<float>(kIconSizes[options_.size]);
     for (size_t i = 0; i < cells_.size(); i++) {
@@ -1284,17 +1435,13 @@ void Switcher::Draw() {
         Entry& e = entries_[index];
         // The chosen window: a fill and an accent outline all round, as Bloom marks what is on.
         if (index == selected_ || index == hover_) {
-            auto shape = Squircle(d2d_.get(), cell, kRadius);
             brush->SetColor(Color(index == selected_ ? look_.selected : look_.hover));
-            if (shape) target_->FillGeometry(shape.get(), brush.get());
+            FillShape(cell, kRadius, brush.get());
             if (index == selected_) {
                 float in = kRing / 2;
-                auto ring = Squircle(
-                    d2d_.get(),
-                    {cell.left + in, cell.top + in, cell.right - in, cell.bottom - in},
-                    kRadius - in);
                 brush->SetColor(Color(look_.accent));
-                if (ring) target_->DrawGeometry(ring.get(), brush.get(), kRing);
+                StrokeShape({cell.left + in, cell.top + in, cell.right - in, cell.bottom - in},
+                            kRadius - in, brush.get(), kRing);
             }
         }
         if (Previews()) {
@@ -1337,6 +1484,9 @@ bool Switcher::Open() {
     RECT r = Layout(monitor);
     PlaceCells();
     if (!Make()) return false;
+    // Buffered painting for this opening only: uxtheme keeps the thread's buffer, as large
+    // as the panel, until it is let go, which Close does on every way out of an opening.
+    if (!buffered_) buffered_ = SUCCEEDED(BufferedPaintInit());
     HINSTANCE module = reinterpret_cast<HINSTANCE>(&__ImageBase);
     WNDCLASSEXW wc{sizeof(wc)};
     wc.lpfnWndProc = Proc;
@@ -1433,6 +1583,9 @@ void Switcher::Close() {
     hover_ = -1;
     std::vector<HWND>().swap(closing_);
     Free();
+    // With the window and the target that drew through it gone nothing paints: the
+    // thread's paint buffer goes now, not with the thread.
+    if (std::exchange(buffered_, false)) BufferedPaintUnInit();
     std::vector<Entry>().swap(entries_);
     std::vector<D2D1_RECT_F>().swap(cells_);
     monitor_ = nullptr;
@@ -1552,13 +1705,28 @@ void Switcher::ShowButton() {
                                   reinterpret_cast<HINSTANCE>(&__ImageBase), nullptr);
         if (!button_) return;
     }
-    BITMAPINFO bi{};
-    bi.bmiHeader = {sizeof(bi.bmiHeader), size, -size, 1, 32, BI_RGB};
-    void* bits = nullptr;
     HDC screen = GetDC(nullptr);
-    HDC dc = CreateCompatibleDC(screen);
-    if (HBITMAP dib = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0)) {
-        HGDIOBJ old = SelectObject(dc, dib);
+    // The DC and its bitmap stay for the opening (Free lets them go): every hover change
+    // draws on them again, cleared first. The bitmap is made anew only for another size.
+    if (!buttonDc_) buttonDc_ = CreateCompatibleDC(screen);
+    if (buttonDc_ && (!buttonDib_ || buttonSize_ != size)) {
+        if (buttonDib_) {
+            SelectObject(buttonDc_, buttonOld_);
+            DeleteObject(buttonDib_);
+            buttonDib_ = nullptr;
+            buttonOld_ = nullptr;
+        }
+        BITMAPINFO bi{};
+        bi.bmiHeader = {sizeof(bi.bmiHeader), size, -size, 1, 32, BI_RGB};
+        void* bits = nullptr;
+        buttonDib_ = CreateDIBSection(buttonDc_, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+        if (buttonDib_) {
+            buttonOld_ = SelectObject(buttonDc_, buttonDib_);
+            buttonSize_ = size;
+        }
+    }
+    if (buttonDib_) {
+        HDC dc = buttonDc_;
         RECT rc{0, 0, size, size};
         if (SUCCEEDED(target_->BindDC(dc, &rc))) {
             target_->BeginDraw();
@@ -1574,10 +1742,7 @@ void Switcher::ShowButton() {
             SetWindowPos(button_, HWND_TOPMOST, 0, 0, 0, 0,
                          SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
         }
-        SelectObject(dc, old);
-        DeleteObject(dib);
     }
-    DeleteDC(dc);
     ReleaseDC(nullptr, screen);
 }
 
@@ -1611,6 +1776,7 @@ void Switcher::DropClosed() {
             entries_.erase(it);
             dropped = true;
         }
+        sources_.erase(w);  // a later window may come with the same handle
         return true;
     });
     if (closing_.empty() || GetTickCount64() - closingSince_ > kCloseWaitMs) {
@@ -1719,7 +1885,6 @@ DWORD WINAPI HookThread(void*) {
 DWORD WINAPI UiThread(void*) {
     SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-    BufferedPaintInit();
     Switcher switcher;
     // The order windows are used in (g_used), from the one in front now. The events come
     // as messages to this thread.
@@ -1767,7 +1932,6 @@ DWORD WINAPI UiThread(void*) {
     std::vector<HWND>().swap(g_used);
     switcher.Close();
     UnregisterClassW(kClassName, reinterpret_cast<HINSTANCE>(&__ImageBase));
-    BufferedPaintUnInit();
     g_active = false;
     if (SUCCEEDED(com)) CoUninitialize();
     return 0;
