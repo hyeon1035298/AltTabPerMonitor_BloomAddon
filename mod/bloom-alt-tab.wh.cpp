@@ -86,8 +86,9 @@
 // windows as live previews (DWM thumbnails) or as app icons, on a panel with Bloom's G2
 // corners drawn on a see-through window, in the order they were used. The window under the
 // mouse has a close button. The look is Bloom's: its colors and the accent picked in Bloom,
-// Segoe UI. It holds memory only while it is open (see Switcher), apart from the order of
-// use (g_used).
+// Segoe UI, and in Bloom's 이슬 (Dew) style a frosted glass panel with the chosen window on
+// a light square. It holds memory only while it is open (see Switcher), apart from the
+// order of use (g_used).
 
 #include <appmodel.h>
 #include <d2d1_1.h>
@@ -224,12 +225,48 @@ constexpr Look kLight{false,      0xFFF4F4F5, 0xFF11181C, 0x1A111111, 0x14111111
                       0xFFFFFFFF, 0x26111111, 0xFFDC3E42, RGB(0xD9, 0xD2, 0xD5)};
 constexpr uint32_t kDangerInk = 0xFFFFFFFF;
 
-// ---- Bloom's accent -------------------------------------------------------------------
+// ---- 이슬 (Dew) -----------------------------------------------------------------------
+
+// Bloom's other style, 이슬 (Dew): one frosted glass panel under a dark outer line, with a
+// rim lit from above and a deep soft shadow, and the chosen window on a light raised
+// square in place of the accent's outline. The values are those of Bloom's own 이슬 glass
+// (Ui/Theme/DewLook.cs). Which style is on is read with the accent (BloomLook below).
+constexpr Look kDewDark{true,       0xFF202025, 0xFFECEDEE, 0x29FFFFFF, 0x14FFFFFF, 0xFFFF7A9E,
+                        0xFF3F3F46, 0x26FFFFFF, 0xFFC62F35, 0};
+constexpr Look kDewLight{false,      0xFFF2F2F6, 0xFF11181C, 0xBDFAFAFA, 0x14111111, 0xFFE04E78,
+                         0xFFFAFAFA, 0x26111111, 0xFFDC3E42, 0};
+
+// A soft shadow as CSS writes one: its color, how far down it falls and its blur, in DIPs.
+struct Shadow {
+    uint32_t color;
+    float drop, blur;
+};
+
+// What 이슬 draws that the default style has nothing like.
+struct Dew {
+    uint32_t edge;                       // the dark line round the panel
+    uint32_t rimTop, rimMid, rimBottom;  // the rim inside it, brightest at the top
+    Shadow deep, close;                  // the panel's two shadows
+    uint32_t lift;                       // the chosen cell: the light along its top,
+    uint32_t line;                       // its hairline (0: none)
+    Shadow cast;                         // and the shadow it casts on the panel
+};
+constexpr Dew kDewDarkGlass{0x8C040408, 0x3DFFFFFF,         0x12FFFFFF, 0x0AFFFFFF,
+                            {0x80060414, 28, 70}, {0x4D060414, 2, 8}, 0x38FFFFFF, 0,
+                            {0x42040408, 2, 8}};
+constexpr Dew kDewLightGlass{0x21111111, 0xF0F8F8F8,         0x80F8F8F8, 0x4DF8F8F8,
+                             {0x3828183C, 28, 70}, {0x1F28183C, 2, 8}, 0xF2F9F9F9, 0x12111111,
+                             {0x1F28183C, 2, 8}};
+// Where the rim's middle color sits down the panel (0 top, 1 bottom).
+constexpr float kDewRimMid = 0.35f;
+
+// ---- Bloom's accent and style ---------------------------------------------------------
 
 // Bloom keeps its accent in its settings.json ("accent": a preset, or "custom" with
 // "accentCustom" #RRGGBB, the light theme's color) and does not hand it to add-ons, so it
 // is read from there with Bloom's own pairs, as the Keep Awake add-on reads it. Without
-// Bloom's settings the Windows accent is used.
+// Bloom's settings the Windows accent is used. The style is in the same file ("uiStyle":
+// "dew" for 이슬; any other word, a file without the key and no Bloom are the default).
 struct AccentPair {
     uint32_t dark, light;
 };
@@ -387,40 +424,53 @@ AccentPair WindowsAccent() {
     return known.value_or(AccentPair{kDark.accent, kLight.accent});
 }
 
-AccentPair ReadAccent(const std::wstring& path) {
+// What an opening takes from Bloom's settings.json.
+struct BloomLook {
+    AccentPair accent{kDark.accent, kLight.accent};
+    bool dew = false;  // the style is 이슬
+};
+
+BloomLook ReadBloomLook(const std::wstring& path) {
+    BloomLook look;
+    bool read = false;
     if (auto text = ReadUtf8File(path, 4 * 1024 * 1024)) {
         try {
             winrt::Windows::Data::Json::JsonObject o{nullptr};
             if (winrt::Windows::Data::Json::JsonObject::TryParse(*text, o)) {
                 auto key = std::wstring(o.GetNamedString(L"accent", L"rose"));
                 auto custom = std::wstring(o.GetNamedString(L"accentCustom", L""));
-                return BloomAccent(key, custom).value_or(AccentPair{kDark.accent, kLight.accent});
+                look.accent =
+                    BloomAccent(key, custom).value_or(AccentPair{kDark.accent, kLight.accent});
+                read = true;
+                // Last, so that a style that is not a word costs the accent nothing.
+                look.dew = o.GetNamedString(L"uiStyle", L"") == L"dew";
             }
         } catch (...) {
         }
     }
-    return WindowsAccent();
+    if (!read) look.accent = WindowsAccent();
+    return look;
 }
 
-// The accent for one opening, on the switcher's thread. Bloom's file is read again only
-// when its time changed, so a color picked in Bloom shows from the next Alt+Tab on; all
-// that is kept between openings is the file's path and time, the two colors, and Windows'
-// own accent with its stamp (WindowsAccent).
-AccentPair CurrentAccent() {
+// The accent and style for one opening, on the switcher's thread. Bloom's file is read
+// again only when its time changed, so a color or a style picked in Bloom shows from the
+// next Alt+Tab on; all that is kept between openings is the file's path and time, the two
+// colors and the style, and Windows' own accent with its stamp (WindowsAccent).
+BloomLook CurrentBloomLook() {
     static FILETIME seen{};
-    static AccentPair accent{kDark.accent, kLight.accent};
+    static BloomLook look;
     static std::wstring path;  // asked of the shell once; empty while that failed
     if (path.empty()) path = BloomSettingsPath();
     WIN32_FILE_ATTRIBUTE_DATA data{};
     if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &data)) {
         seen = {};
-        return accent = WindowsAccent();  // no Bloom: follow Windows as it changes
+        return look = {WindowsAccent(), false};  // no Bloom: follow Windows as it changes
     }
     if (CompareFileTime(&data.ftLastWriteTime, &seen) != 0) {
         seen = data.ftLastWriteTime;
-        accent = ReadAccent(path);
+        look = ReadBloomLook(path);
     }
-    return accent;
+    return look;
 }
 // With glass on the panel lets 5 % of what is behind through; no blur can follow its G2
 // corners, so more would cost the icons and titles their contrast.
@@ -445,6 +495,21 @@ constexpr float kPreviewPad = 6, kPreviewGap = 12, kFallbackIcon = 48;
 // the row allows; its inset from a cell's corner; its cross.
 constexpr float kButtonSizes[] = {16, 18, 20, 22};
 constexpr float kButtonInset = 4, kButtonGrace = 2, kCrossArm = 0.4f, kCrossWidth = 1.5f;
+
+// The spacing a style lays the panel out with.
+struct Metrics {
+    float padX, padY;         // the panel's padding round the icon cells,
+    float previewsPad;        // and round the preview cells
+    float gap;                // between icon cells
+    float itemPad;            // round an icon in its cell
+    float nameGap, nameDrop;  // above and below the chosen window's name under the icons
+};
+constexpr Metrics kMetrics{kPanelPad, kPanelPad, kPanelPad, kGap, kItemPad, kTitleGap + 2, 2};
+// 이슬: the panel has one corner radius whatever is in it, and a chosen icon's square takes
+// its corner from the icon: an app icon's own rounding (14 of 64) plus the padding round
+// it, so the two curves run side by side. A chosen preview's square has a card's corner.
+constexpr Metrics kDewMetrics{22, 26, 16, 12, 10, 16, 0};
+constexpr float kDewRadius = 16, kDewCard = 12, kDewIconCorner = 14.f / 64;
 
 // ---- windows to list -------------------------------------------------------------------
 
@@ -778,6 +843,14 @@ class Switcher {
     void ApplyBackdrop();
     void Paint();
     void Draw();
+    void DrawPanel(ID2D1SolidColorBrush* brush);
+    void DrawDewPanel(ID2D1SolidColorBrush* brush);
+    void DrawDewChosen(const D2D1_RECT_F& cell, ID2D1SolidColorBrush* brush);
+    void DrawShadow(const D2D1_RECT_F& r, float radius, const Shadow& shadow);
+    void Replace(const D2D1_RECT_F& r, float radius, uint32_t argb, ID2D1SolidColorBrush* brush);
+    com_ptr<ID2D1LinearGradientBrush> Fade(const D2D1_GRADIENT_STOP* stops, UINT32 count,
+                                           float height);
+    void ShowShadow();
     void DrawIcon(ID2D1Bitmap* bitmap, D2D1_RECT_F dest);
     ID2D1PathGeometry* ShapeFor(float width, float height, float radius);
     void FillShape(const D2D1_RECT_F& r, float radius, ID2D1Brush* brush);
@@ -796,12 +869,18 @@ class Switcher {
 
     bool Previews() const { return options_.style == Style::previews; }
     float TitleRow() const { return line_ + 8; }  // previews: the title's row
+    const Metrics& Spacing() const { return dew_ ? kDewMetrics : kMetrics; }
+    const Dew& DewGlass() const { return look_.dark ? kDewDarkGlass : kDewLightGlass; }
+    uint32_t PanelFill() const {
+        return (look_.solid & 0x00FFFFFF) | ((glass_ ? kGlassAlpha : 0xFF) << 24);
+    }
 
     HWND hwnd_ = nullptr;
     HMONITOR monitor_ = nullptr;
     Options options_;
     Look look_ = kDark;
     bool glass_ = false;
+    bool dew_ = false;  // this opening is in Bloom's 이슬 style
     std::vector<Entry> entries_;
     int selected_ = 0, hover_ = -1;
     bool switching_ = false;
@@ -817,6 +896,8 @@ class Switcher {
     HBITMAP buttonDib_ = nullptr;
     HGDIOBJ buttonOld_ = nullptr;  // the DC's own bitmap, put back before the DC goes
     int buttonSize_ = 0;
+    // 이슬: the window right under the panel's that holds its shadow (ShowShadow).
+    HWND shadow_ = nullptr;
     // The thread's buffered painting is on for this opening (Open), to be let go by Close.
     bool buffered_ = false;
     // Windows asked to close and not gone yet, and since when.
@@ -825,6 +906,8 @@ class Switcher {
 
     // Layout in DIPs.
     float dpi_ = 96, cellW_ = 0, cellH_ = 0, footer_ = 0, width_ = 0, height_ = 0, gap_ = 0;
+    float padX_ = kPanelPad, padY_ = kPanelPad;  // the panel's padding round the cells
+    float cellRadius_ = kRadius;                 // a cell's corner
     float typeSize_ = kFontSizes[1], line_ = 16;  // the titles' type and line
     int cols_ = 1, perPage_ = 1;
     std::vector<D2D1_RECT_F> cells_;  // the current page's cells
@@ -931,6 +1014,13 @@ LRESULT Switcher::Handle(UINT msg, WPARAM wp, LPARAM lp) {
             break;
         case WM_DPICHANGED:
             return 0;  // each opening lays itself out for its monitor
+        case WM_WINDOWPOSCHANGED:
+            // 이슬: the shadow stays right under the panel when the panel comes to the front.
+            if (shadow_ && !(reinterpret_cast<const WINDOWPOS*>(lp)->flags & SWP_NOZORDER)) {
+                SetWindowPos(shadow_, hwnd_, 0, 0, 0, 0,
+                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+            break;
     }
     return DefWindowProcW(hwnd_, msg, wp, lp);
 }
@@ -1136,6 +1226,7 @@ RECT Switcher::Layout(HMONITOR monitor) {
     float workW = (work.right - work.left) / scale, workH = (work.bottom - work.top) / scale;
     typeSize_ = kFontSizes[options_.size];
     line_ = std::ceil(typeSize_ * 4 / 3);
+    const Metrics& spacing = Spacing();
 
     if (Previews()) {
         // A box per window with its title plate above, every title in the same row
@@ -1146,28 +1237,35 @@ RECT Switcher::Layout(HMONITOR monitor) {
         if (options_.titles != Titles::none) cellH_ += TitleRow() + kPreviewPad;
         footer_ = 0;
         gap_ = kPreviewGap;
+        padX_ = padY_ = spacing.previewsPad;
+        cellRadius_ = dew_ ? kDewCard : kRadius;
     } else {
         float icon = static_cast<float>(kIconSizes[options_.size]);
-        cellW_ = icon + 2 * kItemPad;
-        cellH_ = icon + 2 * kItemPad;
+        cellW_ = icon + 2 * spacing.itemPad;
+        cellH_ = icon + 2 * spacing.itemPad;
         if (options_.titles == Titles::all) {
             cellW_ = std::max(cellW_, std::round(kAllTitlesWidth * typeSize_));
             cellH_ += kTitleGap + line_;
         }
-        footer_ = options_.titles == Titles::selected ? kTitleGap + line_ + 4 : 0;
-        gap_ = kGap;
+        footer_ = options_.titles == Titles::selected
+                      ? spacing.nameGap + line_ + spacing.nameDrop
+                      : 0;
+        gap_ = spacing.gap;
+        padX_ = spacing.padX;
+        padY_ = spacing.padY;
+        cellRadius_ = dew_ ? spacing.itemPad + std::round(icon * kDewIconCorner) : kRadius;
     }
 
     int n = static_cast<int>(entries_.size());
-    float maxW = workW * 0.9f - 2 * kPanelPad, maxH = workH * 0.8f - 2 * kPanelPad - footer_;
+    float maxW = workW * 0.9f - 2 * padX_, maxH = workH * 0.8f - 2 * padY_ - footer_;
     cols_ = std::clamp(static_cast<int>((maxW + gap_) / (cellW_ + gap_)), 1, n);
     int rows = (n + cols_ - 1) / cols_;
     int maxRows = std::max(1, static_cast<int>((maxH + gap_) / (cellH_ + gap_)));
     rows = std::min(rows, maxRows);
     perPage_ = cols_ * rows;
 
-    width_ = 2 * kPanelPad + cols_ * cellW_ + (cols_ - 1) * gap_;
-    height_ = 2 * kPanelPad + rows * cellH_ + (rows - 1) * gap_ + footer_;
+    width_ = 2 * padX_ + cols_ * cellW_ + (cols_ - 1) * gap_;
+    height_ = 2 * padY_ + rows * cellH_ + (rows - 1) * gap_ + footer_;
     int w = static_cast<int>(std::lround(width_ * scale));
     int h = static_cast<int>(std::lround(height_ * scale));
     int x = work.left + (work.right - work.left - w) / 2;
@@ -1185,8 +1283,8 @@ void Switcher::PlaceCells() {
         int row = i / cols_, col = i % cols_;
         // A short last row sits in the middle.
         int inRow = std::min(cols_, shown - row * cols_);
-        float x = kPanelPad + (cols_ - inRow) * (cellW_ + gap_) / 2 + col * (cellW_ + gap_);
-        float y = kPanelPad + row * (cellH_ + gap_);
+        float x = padX_ + (cols_ - inRow) * (cellW_ + gap_) / 2 + col * (cellW_ + gap_);
+        float y = padY_ + row * (cellH_ + gap_);
         cells_.push_back(D2D1::RectF(x, y, x + cellW_, y + cellH_));
     }
 }
@@ -1204,6 +1302,7 @@ void Switcher::Relayout() {
     PlaceCells();
     SetWindowPos(hwnd_, nullptr, r.left, r.top, r.right - r.left, r.bottom - r.top,
                  SWP_NOZORDER | SWP_NOACTIVATE);
+    if (dew_) ShowShadow();
     ShowThumbnails();
     HoverAtCursor();
     InvalidateRect(hwnd_, nullptr, FALSE);
@@ -1385,7 +1484,7 @@ void Switcher::DrawPreview(size_t i, ID2D1SolidColorBrush* brush) {
     D2D1_RECT_F box = PreviewBox(cell);
     if (i >= thumbnails_.size() || !thumbnails_[i].id) {
         brush->SetColor(Color(look_.hover));
-        FillShape(box, kRadius, brush);
+        FillShape(box, dew_ ? cellRadius_ - kPreviewPad : kRadius, brush);
         float x = (box.left + box.right - kFallbackIcon) / 2;
         float y = (box.top + box.bottom - kFallbackIcon) / 2;
         DrawIcon(e.big.get(), {x, y, x + kFallbackIcon, y + kFallbackIcon});
@@ -1409,6 +1508,143 @@ void Switcher::DrawPreview(size_t i, ID2D1SolidColorBrush* brush) {
                       brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
 }
 
+// The panel: G2 corners concentric with the cells' (their radius plus the padding),
+// Bloom's window color and its hairline.
+void Switcher::DrawPanel(ID2D1SolidColorBrush* brush) {
+    D2D1_RECT_F panel{0.5f, 0.5f, width_ - 0.5f, height_ - 0.5f};
+    brush->SetColor(Color(PanelFill()));
+    FillShape(panel, kRadius + kPanelPad, brush);
+    COLORREF c = look_.border;
+    brush->SetColor(Color(0xFF000000u | GetRValue(c) << 16 | GetGValue(c) << 8 | GetBValue(c)));
+    StrokeShape(panel, kRadius + kPanelPad, brush, 1.f);
+}
+
+// A rectangle moved out by `by` on every side (in, when negative).
+D2D1_RECT_F Grown(const D2D1_RECT_F& r, float by) {
+    return {r.left - by, r.top - by, r.right + by, r.bottom + by};
+}
+
+// A brush whose colors run down from y = 0 to `height` through `stops`. Null when it
+// cannot be made.
+com_ptr<ID2D1LinearGradientBrush> Switcher::Fade(const D2D1_GRADIENT_STOP* stops, UINT32 count,
+                                                 float height) {
+    com_ptr<ID2D1GradientStopCollection> colors;
+    com_ptr<ID2D1LinearGradientBrush> brush;
+    if (SUCCEEDED(target_->CreateGradientStopCollection(stops, count, colors.put()))) {
+        target_->CreateLinearGradientBrush(
+            D2D1::LinearGradientBrushProperties({0, 0}, {0, height}), colors.get(), brush.put());
+    }
+    return brush;
+}
+
+// A soft shadow of the rounded rectangle r, close to what a blur would leave. The shadow's
+// own shape is r moved down by the drop; that shape drawn in by as much, its core, is
+// under r wherever the shadow falls and is left out. Round the core go a strip along each
+// side and a quarter circle at each corner, each a gradient as dark as a blurred edge is
+// that far out. They also lie on the rim of r, which the caller clears (Replace).
+void Switcher::DrawShadow(const D2D1_RECT_F& r, float radius, const Shadow& shadow) {
+    constexpr int kSteps = 16;
+    float in = shadow.drop, reach = in + shadow.blur, sigma = shadow.blur / 2;
+    float corner = std::max(radius - in, 0.f), span = corner + reach;
+    D2D1_RECT_F core{r.left + in, r.top + shadow.drop + in, r.right - in,
+                     r.bottom + shadow.drop - in};
+    // The core without its corners: the strips run along it.
+    D2D1_RECT_F mid = Grown(core, -corner);
+    if (mid.right < mid.left || mid.bottom < mid.top) return;
+    // By the distance from the core, along a strip and from a corner's center; the first
+    // stop of the latter covers the core's own corner.
+    D2D1_GRADIENT_STOP along[kSteps + 1], round[kSteps + 2];
+    for (int i = 0; i <= kSteps; i++) {
+        float out = reach * i / kSteps;
+        D2D1_COLOR_F color = Color(shadow.color);
+        color.a *= i == kSteps ? 0 : 0.5f * std::erfc((out - in) / (sigma * 1.4142135f));
+        along[i] = {out / reach, color};
+        round[i + 1] = {(corner + out) / span, color};
+    }
+    round[0] = {0, round[1].color};
+    com_ptr<ID2D1GradientStopCollection> alongStops, roundStops;
+    com_ptr<ID2D1LinearGradientBrush> strip;
+    com_ptr<ID2D1RadialGradientBrush> quarter;
+    if (FAILED(target_->CreateGradientStopCollection(along, ARRAYSIZE(along),
+                                                     alongStops.put())) ||
+        FAILED(target_->CreateGradientStopCollection(round, ARRAYSIZE(round),
+                                                     roundStops.put())) ||
+        FAILED(target_->CreateLinearGradientBrush({}, alongStops.get(), strip.put())) ||
+        FAILED(target_->CreateRadialGradientBrush({{}, {}, span, span}, roundStops.get(),
+                                                  quarter.put()))) {
+        return;
+    }
+    // Whole pixels, so that the pieces meet without a seam.
+    target_->SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+    auto side = [&](D2D1_POINT_2F from, D2D1_POINT_2F to, const D2D1_RECT_F& piece) {
+        strip->SetStartPoint(from);
+        strip->SetEndPoint(to);
+        target_->FillRectangle(piece, strip.get());
+    };
+    side({0, core.top}, {0, core.top - reach}, {mid.left, core.top - reach, mid.right, core.top});
+    side({0, core.bottom}, {0, core.bottom + reach},
+         {mid.left, core.bottom, mid.right, core.bottom + reach});
+    side({core.left, 0}, {core.left - reach, 0},
+         {core.left - reach, mid.top, core.left, mid.bottom});
+    side({core.right, 0}, {core.right + reach, 0},
+         {core.right, mid.top, core.right + reach, mid.bottom});
+    for (int i = 0; i < 4; i++) {
+        bool right = i & 1, bottom = i & 2;
+        D2D1_POINT_2F center{right ? mid.right : mid.left, bottom ? mid.bottom : mid.top};
+        quarter->SetCenter(center);
+        float x = right ? center.x : center.x - span, y = bottom ? center.y : center.y - span;
+        target_->FillRectangle({x, y, x + span, y + span}, quarter.get());
+    }
+    target_->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+}
+
+// Puts a color where the shape is in place of what is drawn there, see-through or not.
+// Only with a device context, which a caller that needs this checks for.
+void Switcher::Replace(const D2D1_RECT_F& r, float radius, uint32_t argb,
+                       ID2D1SolidColorBrush* brush) {
+    context_->SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_COPY);
+    brush->SetColor(Color(argb));
+    FillShape(r, radius, brush);
+    context_->SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
+}
+
+// 이슬's panel: the frosted glass with one corner radius, and inside its edge the rim, a
+// line that is brightest at the top. The dark line outside it and the shadows are on the
+// window under this one (ShowShadow).
+void Switcher::DrawDewPanel(ID2D1SolidColorBrush* brush) {
+    D2D1_RECT_F panel{0, 0, width_, height_};
+    brush->SetColor(Color(PanelFill()));
+    FillShape(panel, kDewRadius, brush);
+    const Dew& glass = DewGlass();
+    const D2D1_GRADIENT_STOP stops[] = {
+        {0, Color(glass.rimTop)}, {kDewRimMid, Color(glass.rimMid)}, {1, Color(glass.rimBottom)}};
+    if (auto rim = Fade(stops, ARRAYSIZE(stops), height_)) {
+        StrokeShape(Grown(panel, -0.5f), kDewRadius - 0.5f, rim.get(), 1.f);
+    }
+}
+
+// 이슬's chosen window: a light square raised off the glass. Its shadow falls on the panel
+// round it and not under it, so the panel is put back where the square goes; then the
+// square, its hairline, and the light along its top, which fades out down the corners.
+void Switcher::DrawDewChosen(const D2D1_RECT_F& cell, ID2D1SolidColorBrush* brush) {
+    const Dew& glass = DewGlass();
+    if (context_) {
+        DrawShadow(cell, cellRadius_, glass.cast);
+        Replace(cell, cellRadius_, PanelFill(), brush);
+    }
+    brush->SetColor(Color(look_.selected));
+    FillShape(cell, cellRadius_, brush);
+    if (glass.line) {
+        brush->SetColor(Color(glass.line));
+        StrokeShape(Grown(cell, 0.25f), cellRadius_ + 0.25f, brush, 0.5f);
+    }
+    const D2D1_GRADIENT_STOP stops[] = {{0, Color(glass.lift)},
+                                        {1, Color(glass.lift & 0x00FFFFFF)}};
+    if (auto lift = Fade(stops, ARRAYSIZE(stops), cellRadius_)) {
+        StrokeShape(Grown(cell, -0.5f), cellRadius_ - 0.5f, lift.get(), 1.f);
+    }
+}
+
 // Reads only icons already loaded (LoadIcons): nothing in here may let a message in.
 void Switcher::Draw() {
     target_->BeginDraw();
@@ -1417,38 +1653,36 @@ void Switcher::Draw() {
 
     com_ptr<ID2D1SolidColorBrush> brush;
     target_->CreateSolidColorBrush(Color(look_.text), brush.put());
-    // The panel: G2 corners concentric with the cells' (their radius plus the padding),
-    // Bloom's window color and its hairline.
-    {
-        D2D1_RECT_F panel{0.5f, 0.5f, width_ - 0.5f, height_ - 0.5f};
-        uint32_t alpha = glass_ ? kGlassAlpha : 0xFF;
-        brush->SetColor(Color((look_.solid & 0x00FFFFFF) | (alpha << 24)));
-        FillShape(panel, kRadius + kPanelPad, brush.get());
-        COLORREF c = look_.border;
-        brush->SetColor(Color(0xFF000000u | GetRValue(c) << 16 | GetGValue(c) << 8 | GetBValue(c)));
-        StrokeShape(panel, kRadius + kPanelPad, brush.get(), 1.f);
+    if (dew_) {
+        DrawDewPanel(brush.get());
+    } else {
+        DrawPanel(brush.get());
     }
+    const Metrics& spacing = Spacing();
     float icon = static_cast<float>(kIconSizes[options_.size]);
     for (size_t i = 0; i < cells_.size(); i++) {
         int index = first_ + static_cast<int>(i);
         const D2D1_RECT_F& cell = cells_[i];
         Entry& e = entries_[index];
-        // The chosen window: a fill and an accent outline all round, as Bloom marks what is on.
-        if (index == selected_ || index == hover_) {
+        if (dew_ && index == selected_) {
+            DrawDewChosen(cell, brush.get());
+        } else if (index == selected_ || index == hover_) {
+            // The chosen window: a fill and an accent outline all round, as Bloom marks
+            // what is on.
             brush->SetColor(Color(index == selected_ ? look_.selected : look_.hover));
-            FillShape(cell, kRadius, brush.get());
+            FillShape(cell, cellRadius_, brush.get());
             if (index == selected_) {
                 float in = kRing / 2;
                 brush->SetColor(Color(look_.accent));
                 StrokeShape({cell.left + in, cell.top + in, cell.right - in, cell.bottom - in},
-                            kRadius - in, brush.get(), kRing);
+                            cellRadius_ - in, brush.get(), kRing);
             }
         }
         if (Previews()) {
             DrawPreview(i, brush.get());
             continue;
         }
-        float left = (cell.left + cell.right - icon) / 2, top = cell.top + kItemPad;
+        float left = (cell.left + cell.right - icon) / 2, top = cell.top + spacing.itemPad;
         DrawIcon(e.icon.get(), {left, top, left + icon, top + icon});
         if (options_.titles == Titles::all) {
             brush->SetColor(Color(look_.text));
@@ -1460,9 +1694,9 @@ void Switcher::Draw() {
     }
     if (!Previews() && options_.titles == Titles::selected) {
         const auto& title = entries_[selected_].title;
-        float y = height_ - kPanelPad - line_ - 2;
+        float y = height_ - padY_ - line_ - spacing.nameDrop;
         brush->SetColor(Color(look_.text));
-        D2D1_RECT_F line{kPanelPad + 8, y, width_ - kPanelPad - 8, y + line_};
+        D2D1_RECT_F line{padX_ + 8, y, width_ - padX_ - 8, y + line_};
         target_->DrawText(title.c_str(), static_cast<UINT32>(title.size()), font_.get(), &line,
                           brush.get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
     }
@@ -1475,9 +1709,14 @@ void Switcher::Draw() {
 
 // Makes everything for one opening and shows the panel once painted, without activating it.
 bool Switcher::Open() {
-    look_ = DarkTheme(options_.theme) ? kDark : kLight;
-    AccentPair accent = CurrentAccent();
-    look_.accent = look_.dark ? accent.dark : accent.light;
+    BloomLook bloom = CurrentBloomLook();
+    dew_ = bloom.dew;
+    if (DarkTheme(options_.theme)) {
+        look_ = dew_ ? kDewDark : kDark;
+    } else {
+        look_ = dew_ ? kDewLight : kLight;
+    }
+    look_.accent = look_.dark ? bloom.accent.dark : bloom.accent.light;
     HMONITOR monitor = GetAltTabTargetMonitor();
     if (!monitor) monitor = MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY);
     monitor_ = monitor;
@@ -1509,6 +1748,7 @@ bool Switcher::Open() {
     // Window previews first take a frame of DWM's, else their boxes would show empty for one.
     GdiFlush();
     if (!thumbnails_.empty()) DwmFlush();
+    if (dew_ && hwnd_) ShowShadow();
     cloak = FALSE;
     DwmSetWindowAttribute(hwnd_, DWMWA_CLOAK, &cloak, sizeof(cloak));
     // A click let in while the first frame's icons loaded may have closed it already.
@@ -1578,6 +1818,7 @@ void Switcher::Close() {
         hwnd_ = nullptr;  // the window's last messages go to DefWindowProc
         DestroyWindow(w);  // its timers and the close button's window go with it
     }
+    if (HWND shadow = std::exchange(shadow_, nullptr)) DestroyWindow(shadow);
     button_ = nullptr;
     buttonHot_ = false;
     hover_ = -1;
@@ -1605,6 +1846,67 @@ int Switcher::HitTest(POINT pt) const {
         }
     }
     return -1;
+}
+
+// ---- 이슬's shadow ----------------------------------------------------------------------
+
+// 이슬: the panel's shadows and the dark line round it, on a window of their own right
+// under the panel's that the mouse goes through. The panel's window stays the size of the
+// panel that way, so a click beside the panel still lands on what is there. The shadow is
+// drawn once for a panel's size and handed to the window; nothing of it is kept here.
+void Switcher::ShowShadow() {
+    if (!hwnd_ || !target_ || !context_) return;
+    const Dew& glass = DewGlass();
+    float scale = dpi_ / 96;
+    RECT panel{};
+    GetWindowRect(hwnd_, &panel);
+    // Room round the panel for the deeper shadow, in whole pixels.
+    int room = static_cast<int>(std::ceil((glass.deep.drop + glass.deep.blur) * scale));
+    int w = panel.right - panel.left + 2 * room, h = panel.bottom - panel.top + 2 * room;
+    if (!shadow_) {
+        shadow_ = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW |
+                                      WS_EX_NOACTIVATE | WS_EX_TOPMOST,
+                                  kClassName, L"", WS_POPUP, 0, 0, 0, 0, nullptr, nullptr,
+                                  reinterpret_cast<HINSTANCE>(&__ImageBase), nullptr);
+        if (!shadow_) return;
+    }
+    HDC screen = GetDC(nullptr);
+    HDC dc = CreateCompatibleDC(screen);
+    BITMAPINFO bi{};
+    bi.bmiHeader = {sizeof(bi.bmiHeader), w, -h, 1, 32, BI_RGB};
+    void* bits = nullptr;
+    HBITMAP dib = dc ? CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0) : nullptr;
+    if (dib) {
+        HGDIOBJ old = SelectObject(dc, dib);
+        RECT rc{0, 0, w, h};
+        com_ptr<ID2D1SolidColorBrush> brush;
+        if (SUCCEEDED(target_->BindDC(dc, &rc)) &&
+            SUCCEEDED(target_->CreateSolidColorBrush(Color(glass.edge), brush.put()))) {
+            float at = room / scale;
+            D2D1_RECT_F r{at, at, at + width_, at + height_};
+            target_->BeginDraw();
+            target_->Clear(Color(0));
+            DrawShadow(r, kDewRadius, glass.deep);
+            DrawShadow(r, kDewRadius, glass.close);
+            // The line is the pixel outside the panel; drawn as far in again, it also lies
+            // under the panel's smoothed edge, and all further in is cleared.
+            brush->SetColor(Color(glass.edge));
+            StrokeShape(r, kDewRadius, brush.get(), 2.f);
+            Replace(Grown(r, -1.f), kDewRadius - 1, 0, brush.get());
+            target_->EndDraw();
+            GdiFlush();
+            POINT to{panel.left - room, panel.top - room}, from{};
+            SIZE extent{w, h};
+            BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+            UpdateLayeredWindow(shadow_, screen, &to, &extent, dc, &from, 0, &blend, ULW_ALPHA);
+            SetWindowPos(shadow_, hwnd_, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        }
+        SelectObject(dc, old);
+        DeleteObject(dib);
+    }
+    if (dc) DeleteDC(dc);
+    ReleaseDC(nullptr, screen);
 }
 
 // ---- closing windows -------------------------------------------------------------------
