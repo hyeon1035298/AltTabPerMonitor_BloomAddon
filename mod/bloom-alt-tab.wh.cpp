@@ -6,7 +6,7 @@
 // @version         1.2.1
 // @include         explorer.exe
 // @architecture    x86-64
-// @compilerOptions -lole32 -loleaut32 -lversion -ld2d1 -ldwmapi -ldwrite -lgdi32 -lruntimeobject -lshcore -lshell32 -lshlwapi -luuid -luxtheme -lwindowscodecs
+// @compilerOptions -lole32 -loleaut32 -lversion -ld2d1 -ldwmapi -ldwrite -lgdi32 -lruntimeobject -lshcore -lshell32 -lshlwapi -luuid -luxtheme -lwindowscodecs -lcoremessaging
 // ==/WindhawkMod==
 
 // ==WindhawkModSettings==
@@ -86,9 +86,9 @@
 // windows as live previews (DWM thumbnails) or as app icons, on a panel with Bloom's G2
 // corners drawn on a see-through window, in the order they were used. The window under the
 // mouse has a close button. The look is Bloom's: its colors and the accent picked in Bloom,
-// Segoe UI, and in Bloom's 이슬 (Dew) style a frosted glass panel with the chosen window on
-// a light square. It holds memory only while it is open (see Switcher), apart from the
-// order of use (g_used).
+// Segoe UI, and in Bloom's 이슬 (Dew) style a frosted glass panel (what is behind it shows
+// blurred, dew-glass.h) with the chosen window on a light square. It holds memory only
+// while it is open (see Switcher), apart from the order of use (g_used).
 
 #include <appmodel.h>
 #include <d2d1_1.h>
@@ -117,6 +117,8 @@
 #include <winrt/Windows.Data.Json.h>
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.UI.ViewManagement.h>
+
+#include "dew-glass.h"
 
 // Included first so that the renaming below reaches only the mod's own code.
 #include <windhawk_utils.h>
@@ -214,15 +216,16 @@ bool DarkTheme(Theme theme) {
 struct Look {
     bool dark;
     uint32_t solid, text, selected, hover, accent;
+    uint32_t plate;  // under the icon of a window that gives no preview
     // The close button: Bloom's button, its edge, and its red, kept for what cannot be
     // undone, under the mouse; the cross on the red is white in both themes.
     uint32_t button, edge, danger;
     COLORREF border;  // the panel's hairline
 };
 constexpr Look kDark{true,       0xFF18181B, 0xFFECEDEE, 0x1AFFFFFF, 0x14FFFFFF, 0xFFFF7A9E,
-                     0xFF3F3F46, 0x26FFFFFF, 0xFFC62F35, RGB(0x35, 0x2E, 0x31)};
+                     0x14FFFFFF, 0xFF3F3F46, 0x26FFFFFF, 0xFFC62F35, RGB(0x35, 0x2E, 0x31)};
 constexpr Look kLight{false,      0xFFF4F4F5, 0xFF11181C, 0x1A111111, 0x14111111, 0xFFE04E78,
-                      0xFFFFFFFF, 0x26111111, 0xFFDC3E42, RGB(0xD9, 0xD2, 0xD5)};
+                      0x14111111, 0xFFFFFFFF, 0x26111111, 0xFFDC3E42, RGB(0xD9, 0xD2, 0xD5)};
 constexpr uint32_t kDangerInk = 0xFFFFFFFF;
 
 // ---- 이슬 (Dew) -----------------------------------------------------------------------
@@ -231,10 +234,13 @@ constexpr uint32_t kDangerInk = 0xFFFFFFFF;
 // rim lit from above and a deep soft shadow, and the chosen window on a light raised
 // square in place of the accent's outline. The values are those of Bloom's own 이슬 glass
 // (Ui/Theme/DewLook.cs). Which style is on is read with the accent (BloomLook below).
+// The light theme's hover is fainter than the default style's: the chosen window's square
+// is near the panel's own color there, and the window under the mouse is not to stand out
+// more than it.
 constexpr Look kDewDark{true,       0xFF202025, 0xFFECEDEE, 0x29FFFFFF, 0x14FFFFFF, 0xFFFF7A9E,
-                        0xFF3F3F46, 0x26FFFFFF, 0xFFC62F35, 0};
-constexpr Look kDewLight{false,      0xFFF2F2F6, 0xFF11181C, 0xBDFAFAFA, 0x14111111, 0xFFE04E78,
-                         0xFFFAFAFA, 0x26111111, 0xFFDC3E42, 0};
+                        0x14FFFFFF, 0xFF3F3F46, 0x26FFFFFF, 0xFFC62F35, 0};
+constexpr Look kDewLight{false,      0xFFF2F2F6, 0xFF11181C, 0xBDFAFAFA, 0x0A111111, 0xFFE04E78,
+                         0x14111111, 0xFFFAFAFA, 0x26111111, 0xFFDC3E42, 0};
 
 // A soft shadow as CSS writes one: its color, how far down it falls and its blur, in DIPs.
 struct Shadow {
@@ -244,6 +250,7 @@ struct Shadow {
 
 // What 이슬 draws that the default style has nothing like.
 struct Dew {
+    uint32_t tint;                       // the panel's alpha over its glass (the frost)
     uint32_t edge;                       // the dark line round the panel
     uint32_t rimTop, rimMid, rimBottom;  // the rim inside it, brightest at the top
     Shadow deep, close;                  // the panel's two shadows
@@ -251,10 +258,10 @@ struct Dew {
     uint32_t line;                       // its hairline (0: none)
     Shadow cast;                         // and the shadow it casts on the panel
 };
-constexpr Dew kDewDarkGlass{0x8C040408, 0x3DFFFFFF,         0x12FFFFFF, 0x0AFFFFFF,
+constexpr Dew kDewDarkGlass{0xB8,       0x8C040408, 0x3DFFFFFF, 0x12FFFFFF, 0x0AFFFFFF,
                             {0x80060414, 28, 70}, {0x4D060414, 2, 8}, 0x38FFFFFF, 0,
                             {0x42040408, 2, 8}};
-constexpr Dew kDewLightGlass{0x21111111, 0xF0F8F8F8,         0x80F8F8F8, 0x4DF8F8F8,
+constexpr Dew kDewLightGlass{0xBD,       0x21111111, 0xF0F8F8F8, 0x80F8F8F8, 0x4DF8F8F8,
                              {0x3828183C, 28, 70}, {0x1F28183C, 2, 8}, 0xF2F9F9F9, 0x12111111,
                              {0x1F28183C, 2, 8}};
 // Where the rim's middle color sits down the panel (0 top, 1 bottom).
@@ -266,7 +273,8 @@ constexpr float kDewRimMid = 0.35f;
 // "accentCustom" #RRGGBB, the light theme's color) and does not hand it to add-ons, so it
 // is read from there with Bloom's own pairs, as the Keep Awake add-on reads it. Without
 // Bloom's settings the Windows accent is used. The style is in the same file ("uiStyle":
-// "dew" for 이슬; any other word, a file without the key and no Bloom are the default).
+// "dew" for 이슬; any other word, a file without the key and no Bloom are the default),
+// and so is how much 이슬's glass lets through (유리 투명도, "glassTransparency").
 struct AccentPair {
     uint32_t dark, light;
 };
@@ -428,6 +436,7 @@ AccentPair WindowsAccent() {
 struct BloomLook {
     AccentPair accent{kDark.accent, kLight.accent};
     bool dew = false;  // the style is 이슬
+    int see = 30;      // 유리 투명도, 15 to 75
 };
 
 BloomLook ReadBloomLook(const std::wstring& path) {
@@ -442,8 +451,11 @@ BloomLook ReadBloomLook(const std::wstring& path) {
                 look.accent =
                     BloomAccent(key, custom).value_or(AccentPair{kDark.accent, kLight.accent});
                 read = true;
-                // Last, so that a style that is not a word costs the accent nothing.
+                // Last, so that a value of the wrong kind costs what was read before it
+                // nothing.
                 look.dew = o.GetNamedString(L"uiStyle", L"") == L"dew";
+                look.see =
+                    static_cast<int>(std::lround(o.GetNamedNumber(L"glassTransparency", 30)));
             }
         } catch (...) {
         }
@@ -455,7 +467,8 @@ BloomLook ReadBloomLook(const std::wstring& path) {
 // The accent and style for one opening, on the switcher's thread. Bloom's file is read
 // again only when its time changed, so a color or a style picked in Bloom shows from the
 // next Alt+Tab on; all that is kept between openings is the file's path and time, the two
-// colors and the style, and Windows' own accent with its stamp (WindowsAccent).
+// colors, the style and its glass's setting, and Windows' own accent with its stamp
+// (WindowsAccent).
 BloomLook CurrentBloomLook() {
     static FILETIME seen{};
     static BloomLook look;
@@ -464,7 +477,7 @@ BloomLook CurrentBloomLook() {
     WIN32_FILE_ATTRIBUTE_DATA data{};
     if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &data)) {
         seen = {};
-        return look = {WindowsAccent(), false};  // no Bloom: follow Windows as it changes
+        return look = {WindowsAccent()};  // no Bloom: follow Windows as it changes
     }
     if (CompareFileTime(&data.ftLastWriteTime, &seen) != 0) {
         seen = data.ftLastWriteTime;
@@ -472,9 +485,25 @@ BloomLook CurrentBloomLook() {
     }
     return look;
 }
-// With glass on the panel lets 5 % of what is behind through; no blur can follow its G2
-// corners, so more would cost the icons and titles their contrast.
+
+// With glass on the default style's panel lets 5 % of what is behind through, unblurred,
+// so more would cost the icons and titles their contrast. 이슬's panel has a glass under it
+// that blurs what is behind (Dew::tint, ShowGlass), from the Windows that draws one for a
+// program's own window (11 22H2) on.
 constexpr uint32_t kGlassAlpha = 0xF2;
+constexpr DWORD kGlassBuild = 22621;
+
+DWORD WindowsBuild() {
+    static const DWORD build = [] {
+        using Fn = LONG(WINAPI*)(PRTL_OSVERSIONINFOW);
+        RTL_OSVERSIONINFOW v{};
+        v.dwOSVersionInfoSize = sizeof(v);
+        auto ask = reinterpret_cast<Fn>(
+            GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlGetVersion"));
+        return ask && ask(&v) == 0 ? v.dwBuildNumber : 0ul;
+    }();
+    return build;
+}
 
 D2D1_COLOR_F Color(uint32_t argb) {
     return {((argb >> 16) & 0xFF) / 255.f, ((argb >> 8) & 0xFF) / 255.f, (argb & 0xFF) / 255.f,
@@ -812,7 +841,8 @@ com_ptr<ID2D1PathGeometry> Squircle(ID2D1Factory* factory, D2D1_RECT_F r, float 
 // as the panel) are made on Alt+Tab and let go when it closes. Nothing is kept between
 // openings and no timer runs while it is closed. The target draws on the CPU, so no
 // graphics device is made; the previews are DWM thumbnails, which DWM draws, so they cost
-// the process only a handle.
+// the process only a handle. 이슬's glass is DWM's to draw too: its window and compositor
+// go with the opening, and only the dispatcher queue they need stays for the thread.
 class Switcher {
    public:
     void Start(bool back, bool win);
@@ -820,6 +850,7 @@ class Switcher {
     void Commit(int index);
     void Cancel();
     void Close();
+    void Stop();
     void CloseSelected() { CloseWindowAt(selected_); }
     bool IsOpen() const { return hwnd_ != nullptr; }
     int Cols() const { return cols_; }
@@ -851,6 +882,8 @@ class Switcher {
     com_ptr<ID2D1LinearGradientBrush> Fade(const D2D1_GRADIENT_STOP* stops, UINT32 count,
                                            float height);
     void ShowShadow();
+    void ShowGlass();
+    void Stack();
     void DrawIcon(ID2D1Bitmap* bitmap, D2D1_RECT_F dest);
     ID2D1PathGeometry* ShapeFor(float width, float height, float radius);
     void FillShape(const D2D1_RECT_F& r, float radius, ID2D1Brush* brush);
@@ -871,8 +904,11 @@ class Switcher {
     float TitleRow() const { return line_ + 8; }  // previews: the title's row
     const Metrics& Spacing() const { return dew_ ? kDewMetrics : kMetrics; }
     const Dew& DewGlass() const { return look_.dark ? kDewDarkGlass : kDewLightGlass; }
+    // 이슬's panel is see-through only over its glass: with nothing to blur what is behind,
+    // it is solid.
     uint32_t PanelFill() const {
-        return (look_.solid & 0x00FFFFFF) | ((glass_ ? kGlassAlpha : 0xFF) << 24);
+        uint32_t alpha = dew_ ? (frosted_ ? DewGlass().tint : 0xFF) : glass_ ? kGlassAlpha : 0xFF;
+        return (look_.solid & 0x00FFFFFF) | alpha << 24;
     }
 
     HWND hwnd_ = nullptr;
@@ -881,6 +917,7 @@ class Switcher {
     Look look_ = kDark;
     bool glass_ = false;
     bool dew_ = false;  // this opening is in Bloom's 이슬 style
+    int see_ = 30;      // Bloom's 유리 투명도, for 이슬's glass
     std::vector<Entry> entries_;
     int selected_ = 0, hover_ = -1;
     bool switching_ = false;
@@ -896,7 +933,11 @@ class Switcher {
     HBITMAP buttonDib_ = nullptr;
     HGDIOBJ buttonOld_ = nullptr;  // the DC's own bitmap, put back before the DC goes
     int buttonSize_ = 0;
-    // 이슬: the window right under the panel's that holds its shadow (ShowShadow).
+    // 이슬: under the panel's window its glass (ShowGlass), and under that the window that
+    // holds its shadow (ShowShadow). frosted_: the glass is on the screen, so the panel is
+    // drawn see-through over it.
+    glass::Glass frost_;
+    bool frosted_ = false;
     HWND shadow_ = nullptr;
     // The thread's buffered painting is on for this opening (Open), to be let go by Close.
     bool buffered_ = false;
@@ -947,6 +988,7 @@ enum : UINT {
     kCancel,
     kClose,  // the selected window
     kStopUi,
+    kFrosted,  // to the panel's window: 이슬's glass is on the screen (Glass::Show)
 };
 enum : UINT_PTR { kAltTimer = 1, kCloseTimer };
 // How often a window asked to close is looked for, and how long before one that stays (a
@@ -987,6 +1029,12 @@ LRESULT Switcher::Handle(UINT msg, WPARAM wp, LPARAM lp) {
         case WM_ACTIVATE:
             if (LOWORD(wp) == WA_INACTIVE && !switching_) Close();
             return 0;
+        case kFrosted:
+            if (frost_.Window() && !frosted_) {
+                frosted_ = true;
+                InvalidateRect(hwnd_, nullptr, FALSE);
+            }
+            return 0;
         case WM_MOUSEMOVE:
             Hover({GET_X_LPARAM(lp), GET_Y_LPARAM(lp)});
             return 0;
@@ -1015,11 +1063,8 @@ LRESULT Switcher::Handle(UINT msg, WPARAM wp, LPARAM lp) {
         case WM_DPICHANGED:
             return 0;  // each opening lays itself out for its monitor
         case WM_WINDOWPOSCHANGED:
-            // 이슬: the shadow stays right under the panel when the panel comes to the front.
-            if (shadow_ && !(reinterpret_cast<const WINDOWPOS*>(lp)->flags & SWP_NOZORDER)) {
-                SetWindowPos(shadow_, hwnd_, 0, 0, 0, 0,
-                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-            }
+            // 이슬: what lies under the panel stays there when the panel comes to the front.
+            if (!(reinterpret_cast<const WINDOWPOS*>(lp)->flags & SWP_NOZORDER)) Stack();
             break;
     }
     return DefWindowProcW(hwnd_, msg, wp, lp);
@@ -1302,7 +1347,10 @@ void Switcher::Relayout() {
     PlaceCells();
     SetWindowPos(hwnd_, nullptr, r.left, r.top, r.right - r.left, r.bottom - r.top,
                  SWP_NOZORDER | SWP_NOACTIVATE);
-    if (dew_) ShowShadow();
+    if (dew_) {
+        ShowGlass();
+        ShowShadow();
+    }
     ShowThumbnails();
     HoverAtCursor();
     InvalidateRect(hwnd_, nullptr, FALSE);
@@ -1483,7 +1531,7 @@ void Switcher::DrawPreview(size_t i, ID2D1SolidColorBrush* brush) {
     Entry& e = entries_[index];
     D2D1_RECT_F box = PreviewBox(cell);
     if (i >= thumbnails_.size() || !thumbnails_[i].id) {
-        brush->SetColor(Color(look_.hover));
+        brush->SetColor(Color(look_.plate));
         FillShape(box, dew_ ? cellRadius_ - kPreviewPad : kRadius, brush);
         float x = (box.left + box.right - kFallbackIcon) / 2;
         float y = (box.top + box.bottom - kFallbackIcon) / 2;
@@ -1608,9 +1656,9 @@ void Switcher::Replace(const D2D1_RECT_F& r, float radius, uint32_t argb,
     context_->SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
 }
 
-// 이슬's panel: the frosted glass with one corner radius, and inside its edge the rim, a
-// line that is brightest at the top. The dark line outside it and the shadows are on the
-// window under this one (ShowShadow).
+// 이슬's panel: the frost with one corner radius, see-through over its glass (ShowGlass)
+// and solid without one, and inside its edge the rim, a line that is brightest at the top.
+// The dark line outside it and the shadows are on a window under this one (ShowShadow).
 void Switcher::DrawDewPanel(ID2D1SolidColorBrush* brush) {
     D2D1_RECT_F panel{0, 0, width_, height_};
     brush->SetColor(Color(PanelFill()));
@@ -1666,6 +1714,13 @@ void Switcher::Draw() {
         Entry& e = entries_[index];
         if (dew_ && index == selected_) {
             DrawDewChosen(cell, brush.get());
+            // Among previews the square alone is too close to the panel to tell which
+            // window Alt going up picks: it keeps the accent's outline there, inside its
+            // own edge.
+            if (Previews()) {
+                brush->SetColor(Color(look_.accent));
+                StrokeShape(Grown(cell, -kRing / 2), cellRadius_ - 1, brush.get(), kRing);
+            }
         } else if (index == selected_ || index == hover_) {
             // The chosen window: a fill and an accent outline all round, as Bloom marks
             // what is on.
@@ -1711,6 +1766,7 @@ void Switcher::Draw() {
 bool Switcher::Open() {
     BloomLook bloom = CurrentBloomLook();
     dew_ = bloom.dew;
+    see_ = bloom.see;
     if (DarkTheme(options_.theme)) {
         look_ = dew_ ? kDewDark : kDark;
     } else {
@@ -1748,11 +1804,17 @@ bool Switcher::Open() {
     // Window previews first take a frame of DWM's, else their boxes would show empty for one.
     GdiFlush();
     if (!thumbnails_.empty()) DwmFlush();
-    if (dew_ && hwnd_) ShowShadow();
     cloak = FALSE;
     DwmSetWindowAttribute(hwnd_, DWMWA_CLOAK, &cloak, sizeof(cloak));
     // A click let in while the first frame's icons loaded may have closed it already.
-    return hwnd_ != nullptr;
+    if (!hwnd_) return false;
+    // 이슬: the glass and the shadow follow the panel's first frame, which costs what the
+    // default style's does that way. The panel is solid until its glass is there (kFrosted).
+    if (dew_) {
+        ShowGlass();
+        ShowShadow();
+    }
+    return true;
 }
 
 void Switcher::Start(bool back, bool win) {
@@ -1819,6 +1881,8 @@ void Switcher::Close() {
         DestroyWindow(w);  // its timers and the close button's window go with it
     }
     if (HWND shadow = std::exchange(shadow_, nullptr)) DestroyWindow(shadow);
+    frost_.Hide();
+    frosted_ = false;
     button_ = nullptr;
     buttonHot_ = false;
     hover_ = -1;
@@ -1835,6 +1899,12 @@ void Switcher::Close() {
     g_active = false;
 }
 
+// The thread's end.
+void Switcher::Stop() {
+    Close();
+    frost_.Stop();
+}
+
 // pt in client pixels.
 int Switcher::HitTest(POINT pt) const {
     float scale = dpi_ / 96;
@@ -1848,12 +1918,34 @@ int Switcher::HitTest(POINT pt) const {
     return -1;
 }
 
-// ---- 이슬's shadow ----------------------------------------------------------------------
+// ---- 이슬's glass and shadow ------------------------------------------------------------
 
-// 이슬: the panel's shadows and the dark line round it, on a window of their own right
-// under the panel's that the mouse goes through. The panel's window stays the size of the
-// panel that way, so a click beside the panel still lands on what is there. The shadow is
-// drawn once for a panel's size and handed to the window; nothing of it is kept here.
+// 이슬: the glass right under the panel, where Bloom's glass is on (pill.glass, Windows'
+// transparency effects) and Windows draws one. Without it the panel stays solid.
+void Switcher::ShowGlass() {
+    if (!hwnd_ || !glass_ || WindowsBuild() < kGlassBuild) return;
+    if (!frost_.Show(hwnd_, kClassName, reinterpret_cast<HINSTANCE>(&__ImageBase), kFrosted,
+                     kDewRadius * dpi_ / 96, look_.dark, see_) &&
+        std::exchange(frosted_, false)) {
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+// 이슬: the glass right under the panel and the shadow right under the glass.
+void Switcher::Stack() {
+    HWND above = hwnd_;
+    for (HWND w : {frost_.Window(), shadow_}) {
+        if (!w) continue;
+        SetWindowPos(w, above, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        above = w;
+    }
+}
+
+// 이슬: the panel's shadows and the dark line round it, on a window of their own under
+// the panel's and its glass's that the mouse goes through. The panel's window stays the
+// size of the panel that way, so a click beside the panel still lands on what is there.
+// The shadow is drawn once for a panel's size and handed to the window; nothing of it is
+// kept here.
 void Switcher::ShowShadow() {
     if (!hwnd_ || !target_ || !context_) return;
     const Dew& glass = DewGlass();
@@ -1899,7 +1991,7 @@ void Switcher::ShowShadow() {
             SIZE extent{w, h};
             BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
             UpdateLayeredWindow(shadow_, screen, &to, &extent, dc, &from, 0, &blend, ULW_ALPHA);
-            SetWindowPos(shadow_, hwnd_, 0, 0, 0, 0,
+            SetWindowPos(shadow_, frost_.Window() ? frost_.Window() : hwnd_, 0, 0, 0, 0,
                          SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
         }
         SelectObject(dc, old);
@@ -2232,7 +2324,7 @@ DWORD WINAPI UiThread(void*) {
         if (h) UnhookWinEvent(h);
     }
     std::vector<HWND>().swap(g_used);
-    switcher.Close();
+    switcher.Stop();
     UnregisterClassW(kClassName, reinterpret_cast<HINSTANCE>(&__ImageBase));
     g_active = false;
     if (SUCCEEDED(com)) CoUninitialize();
