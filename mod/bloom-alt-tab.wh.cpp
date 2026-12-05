@@ -118,6 +118,7 @@
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.UI.ViewManagement.h>
 
+#include "bloom_accent.h"
 #include "dew-glass.h"
 
 // Included first so that the renaming below reaches only the mod's own code.
@@ -222,9 +223,11 @@ struct Look {
     uint32_t button, edge, danger;
     COLORREF border;  // the panel's hairline
 };
-constexpr Look kDark{true,       0xFF18181B, 0xFFECEDEE, 0x1AFFFFFF, 0x14FFFFFF, 0xFFFF7A9E,
+constexpr Look kDark{true,       0xFF18181B, 0xFFECEDEE, 0x1AFFFFFF, 0x14FFFFFF,
+                     bloom::kDefaultAccent.dark,
                      0x14FFFFFF, 0xFF3F3F46, 0x26FFFFFF, 0xFFC62F35, RGB(0x35, 0x2E, 0x31)};
-constexpr Look kLight{false,      0xFFF4F4F5, 0xFF11181C, 0x1A111111, 0x14111111, 0xFFE04E78,
+constexpr Look kLight{false,      0xFFF4F4F5, 0xFF11181C, 0x1A111111, 0x14111111,
+                      bloom::kDefaultAccent.light,
                       0x14111111, 0xFFFFFFFF, 0x26111111, 0xFFDC3E42, RGB(0xD9, 0xD2, 0xD5)};
 constexpr uint32_t kDangerInk = 0xFFFFFFFF;
 
@@ -237,9 +240,11 @@ constexpr uint32_t kDangerInk = 0xFFFFFFFF;
 // The light theme's hover is fainter than the default style's: the chosen window's square
 // is near the panel's own color there, and the window under the mouse is not to stand out
 // more than it.
-constexpr Look kDewDark{true,       0xFF202025, 0xFFECEDEE, 0x29FFFFFF, 0x14FFFFFF, 0xFFFF7A9E,
+constexpr Look kDewDark{true,       0xFF202025, 0xFFECEDEE, 0x29FFFFFF, 0x14FFFFFF,
+                        bloom::kDefaultAccent.dark,
                         0x14FFFFFF, 0xFF3F3F46, 0x26FFFFFF, 0xFFC62F35, 0};
-constexpr Look kDewLight{false,      0xFFF2F2F6, 0xFF11181C, 0xBDFAFAFA, 0x0A111111, 0xFFE04E78,
+constexpr Look kDewLight{false,      0xFFF2F2F6, 0xFF11181C, 0xBDFAFAFA, 0x0A111111,
+                         bloom::kDefaultAccent.light,
                          0x14111111, 0xFFFAFAFA, 0x26111111, 0xFFDC3E42, 0};
 
 // A soft shadow as CSS writes one: its color, how far down it falls and its blur, in DIPs.
@@ -271,81 +276,11 @@ constexpr float kDewRimMid = 0.35f;
 
 // Bloom keeps its accent in its settings.json ("accent": a preset, or "custom" with
 // "accentCustom" #RRGGBB, the light theme's color) and does not hand it to add-ons, so it
-// is read from there with Bloom's own pairs, as the Keep Awake add-on reads it. Without
-// Bloom's settings the Windows accent is used. The style is in the same file ("uiStyle":
+// is read from there with Bloom's own pairs (bloom_accent.h). Without Bloom's settings the
+// Windows accent is used. The style is in the same file ("uiStyle":
 // "dew" for 이슬; any other word, a file without the key and no Bloom are the default),
 // and so is how much 이슬's glass lets through (유리 투명도, "glassTransparency").
-struct AccentPair {
-    uint32_t dark, light;
-};
-
-// HSL, as Bloom lifts a typed color for the dark theme.
-void ToHsl(uint32_t argb, double& h, double& s, double& l) {
-    double r = ((argb >> 16) & 0xFF) / 255.0, g = ((argb >> 8) & 0xFF) / 255.0,
-           b = (argb & 0xFF) / 255.0;
-    double hi = std::max({r, g, b}), lo = std::min({r, g, b}), d = hi - lo;
-    l = (hi + lo) / 2;
-    s = d == 0 ? 0 : d / (1 - std::fabs(2 * l - 1));
-    h = d == 0     ? 0
-        : hi == r  ? 60 * std::fmod((g - b) / d + 6, 6)
-        : hi == g  ? 60 * ((b - r) / d + 2)
-                   : 60 * ((r - g) / d + 4);
-}
-
-uint32_t FromHsl(double h, double s, double l) {
-    double c = (1 - std::fabs(2 * l - 1)) * s;
-    double x = c * (1 - std::fabs(std::fmod(h / 60, 2) - 1)), m = l - c / 2;
-    double r = 0, g = 0, b = 0;
-    switch (static_cast<int>(h / 60) % 6) {
-        case 0: r = c, g = x; break;
-        case 1: r = x, g = c; break;
-        case 2: g = c, b = x; break;
-        case 3: g = x, b = c; break;
-        case 4: r = x, b = c; break;
-        default: r = c, b = x; break;
-    }
-    auto byte = [&](double v) {
-        return static_cast<uint32_t>(std::lround(std::clamp(v + m, 0.0, 1.0) * 255));
-    };
-    return 0xFF000000u | byte(r) << 16 | byte(g) << 8 | byte(b);
-}
-
-std::optional<AccentPair> BloomAccent(const std::wstring& key, const std::wstring& custom) {
-    static constexpr struct {
-        PCWSTR key;
-        AccentPair pair;
-    } kPresets[] = {
-        {L"rose", {0xFFFF7A9E, 0xFFE04E78}},      {L"lavender", {0xFFB49CFF, 0xFF7B5BDB}},
-        {L"sky", {0xFF72B6FF, 0xFF2F72D6}},       {L"mint", {0xFF5ED3AE, 0xFF168F6C}},
-        {L"tangerine", {0xFFFF9B5E, 0xFFD9652A}}, {L"lemon", {0xFFEDC94F, 0xFFA87C00}},
-        {L"gray", {0xFFE4E4E4, 0xFF2E2E2E}},
-    };
-    if (key == L"custom") {
-        std::wstring t = custom;
-        if (!t.empty() && t[0] == L'#') t.erase(0, 1);
-        if (t.size() != 6 || t.find_first_not_of(L"0123456789abcdefABCDEF") != std::wstring::npos) {
-            return std::nullopt;
-        }
-        uint32_t light = 0xFF000000u | static_cast<uint32_t>(wcstoul(t.c_str(), nullptr, 16));
-        double h, s, l;
-        ToHsl(light, h, s, l);
-        return AccentPair{FromHsl(h, s, std::max(l, std::min(0.86, l + 0.18))), light};
-    }
-    for (const auto& p : kPresets) {
-        if (key == p.key) return p.pair;
-    }
-    return std::nullopt;
-}
-
-std::wstring BloomSettingsPath() {
-    PWSTR folder = nullptr;
-    std::wstring path;
-    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, nullptr, &folder))) {
-        path = std::wstring(folder) + L"\\Bloom\\settings.json";
-    }
-    CoTaskMemFree(folder);
-    return path;
-}
+using bloom::AccentPair;
 
 std::optional<std::wstring> ReadUtf8File(const std::wstring& path, DWORD maxBytes) {
     HANDLE file = CreateFileW(path.c_str(), GENERIC_READ,
@@ -429,12 +364,12 @@ AccentPair WindowsAccent() {
     known = AskWindowsAccent();
     seen = stamp;
     askedAt = now;
-    return known.value_or(AccentPair{kDark.accent, kLight.accent});
+    return known.value_or(bloom::kDefaultAccent);
 }
 
 // What an opening takes from Bloom's settings.json.
 struct BloomLook {
-    AccentPair accent{kDark.accent, kLight.accent};
+    AccentPair accent = bloom::kDefaultAccent;
     bool dew = false;  // the style is 이슬
     int see = 30;      // 유리 투명도, 15 to 75
 };
@@ -446,10 +381,10 @@ BloomLook ReadBloomLook(const std::wstring& path) {
         try {
             winrt::Windows::Data::Json::JsonObject o{nullptr};
             if (winrt::Windows::Data::Json::JsonObject::TryParse(*text, o)) {
-                auto key = std::wstring(o.GetNamedString(L"accent", L"rose"));
-                auto custom = std::wstring(o.GetNamedString(L"accentCustom", L""));
-                look.accent =
-                    BloomAccent(key, custom).value_or(AccentPair{kDark.accent, kLight.accent});
+                auto key = std::wstring(
+                    o.GetNamedString(bloom::kSettingsAccent, bloom::kAccentPresets[0].key));
+                auto custom = std::wstring(o.GetNamedString(bloom::kSettingsAccentCustom, L""));
+                look.accent = bloom::ResolveAccent(key, custom).value_or(bloom::kDefaultAccent);
                 read = true;
                 // Last, so that a value of the wrong kind costs what was read before it
                 // nothing.
@@ -473,7 +408,7 @@ BloomLook CurrentBloomLook() {
     static FILETIME seen{};
     static BloomLook look;
     static std::wstring path;  // asked of the shell once; empty while that failed
-    if (path.empty()) path = BloomSettingsPath();
+    if (path.empty()) path = bloom::SettingsPath();
     WIN32_FILE_ATTRIBUTE_DATA data{};
     if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &data)) {
         seen = {};
