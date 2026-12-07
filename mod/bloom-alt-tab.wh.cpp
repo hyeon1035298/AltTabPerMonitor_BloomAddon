@@ -9,6 +9,8 @@
 // @compilerOptions -lole32 -loleaut32 -lversion -ld2d1 -ldwmapi -ldwrite -lgdi32 -lruntimeobject -lshcore -lshell32 -lshlwapi -luuid -luxtheme -lwindowscodecs -lcoremessaging
 // ==/WindhawkMod==
 
+// Windhawk reads the settings below line by line as YAML: never rewrapped.
+// clang-format off
 // ==WindhawkModSettings==
 /*
 - switcher:
@@ -73,6 +75,7 @@
   $name: 모양
 */
 // ==/WindhawkModSettings==
+// clang-format on
 
 // The add-on's mod: the Windhawk mod "Alt+Tab per monitor" (alt-tab-per-monitor.wh.cpp,
 // MIT, included below unchanged) and a switcher of the add-on's own that can stand in for

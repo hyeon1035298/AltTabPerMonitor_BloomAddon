@@ -10,6 +10,8 @@
 // @compilerOptions -lole32 -loleaut32 -lversion
 // ==/WindhawkMod==
 
+// Windhawk reads the readme and the settings below line by line (the settings as YAML): never rewrapped.
+// clang-format off
 // ==WindhawkModReadme==
 /*
 # Alt+Tab per monitor
@@ -62,6 +64,7 @@ Both Alt+Tab and Win+Alt+Tab can be independently configured with:
       Windows from cursor's monitor, but all windows when on primary
 */
 // ==/WindhawkModSettings==
+// clang-format on
 
 #include <windhawk_utils.h>
 
