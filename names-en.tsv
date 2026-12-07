@@ -1,17 +1,17 @@
 group:switcher	Switcher
 switcher.style	Display style
-switcher.style#about	Window previews and icon switcher are drawn on a Bloom-styled panel by this add-on. The default Windows switcher appears when an administrator window is in front
-switcher.style=windows	Windows switcher
-switcher.style=previews	Window previews
-switcher.style=icons	Icon switcher
+switcher.style#about	This add-on draws Bloom previews and Bloom icons in Bloom's style. When an administrator window is in front, it uses Windows default
+switcher.style=windows	Windows default
+switcher.style=previews	Bloom previews
+switcher.style=icons	Bloom icons
 switcher.iconSize	Size
-switcher.iconSize#about	In window previews and icon switcher
+switcher.iconSize#about	Only applies to Bloom previews and Bloom icons
 switcher.iconSize=small	Small
 switcher.iconSize=medium	Normal
 switcher.iconSize=large	Large
 switcher.iconSize=huge	Extra large
 switcher.titles	Window titles
-switcher.titles#about	In window previews and icon switcher
+switcher.titles#about	Only applies to Bloom previews and Bloom icons
 switcher.titles=none	Hidden
 switcher.titles=selected	Selected window only
 switcher.titles=all	All
@@ -32,7 +32,7 @@ monitor.winAltTabWindows=allMonitors	Windows on all monitors
 monitor.winAltTabWindows=cursorMonitorExceptPrimary	Windows on monitor with cursor, or all windows on primary monitor
 group:pill	Appearance
 pill.theme	Theme
-pill.theme#about	Light or dark theme for window previews and icon switcher. When used as a Bloom add-on, it follows Bloom's theme
+pill.theme#about	Light or dark theme for Bloom previews and Bloom icons. Follows Bloom's theme when used as a Bloom add-on
 pill.theme=system	Windows app theme
 pill.theme=dark	Dark
 pill.theme=light	Light

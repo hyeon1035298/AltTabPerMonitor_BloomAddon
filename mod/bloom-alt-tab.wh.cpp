@@ -16,14 +16,14 @@
 - switcher:
   - style: windows
     $name: 표시 방식
-    $description: 창 미리보기와 아이콘 전환기는 이 애드온이 Bloom 모양 판에 그립니다. 관리자 권한 창이 앞에 있을 때는 Windows 전환기가 뜹니다
+    $description: Bloom 미리보기와 Bloom 아이콘은 이 애드온이 Bloom 모양으로 직접 그립니다. 관리자 권한 창이 앞에 있으면 Windows 기본으로 뜹니다
     $options:
-    - windows: Windows 전환기
-    - previews: 창 미리보기
-    - icons: 아이콘 전환기
+    - windows: Windows 기본
+    - previews: Bloom 미리보기
+    - icons: Bloom 아이콘
   - iconSize: medium
     $name: 크기
-    $description: 창 미리보기와 아이콘 전환기에서
+    $description: Bloom 미리보기와 Bloom 아이콘에만 쓰입니다
     $options:
     - small: 작게
     - medium: 보통
@@ -31,7 +31,7 @@
     - huge: 아주 크게
   - titles: selected
     $name: 창 이름
-    $description: 창 미리보기와 아이콘 전환기에서
+    $description: Bloom 미리보기와 Bloom 아이콘에만 쓰입니다
     $options:
     - none: 보이지 않음
     - selected: 고른 창만
@@ -64,7 +64,7 @@
 - pill:
   - theme: system
     $name: 테마
-    $description: 창 미리보기와 아이콘 전환기의 라이트·다크. Bloom 애드온으로 쓰면 Bloom의 테마를 따릅니다
+    $description: Bloom 미리보기와 Bloom 아이콘의 라이트, 다크 테마입니다. Bloom 애드온으로 쓰면 Bloom 테마를 따릅니다
     $options:
     - system: Windows 앱 테마
     - dark: 다크

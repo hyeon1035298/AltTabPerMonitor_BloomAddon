@@ -7,14 +7,14 @@
     "switcher.style": {
       "name": { "ko": "모양", "en": "Appearance", "ja": "外観", "zh": "外观" },
       "about": {
-        "ko": "관리자 권한 창이 앞에 있으면 Windows 모양으로 뜹니다",
-        "en": "Shows the default Windows switcher when an administrator window is in front",
-        "ja": "管理者権限のウィンドウが前面にある場合は Windows 標準のスイッチャーが表示されます",
-        "zh": "当前台为管理员权限窗口时，将显示 Windows 原生切换器"
+        "ko": "관리자 권한 창이 앞에 있으면 항상 Windows 기본으로 뜹니다",
+        "en": "Always uses Windows default when an administrator window is in front",
+        "ja": "管理者権限のウィンドウが前面にあるときは、Windows 標準で表示されます",
+        "zh": "管理员权限窗口在最前面时，会使用 Windows 默认"
       },
       "options": {
         "windows": {
-          "name": { "ko": "창 미리 보기", "en": "Window previews", "ja": "ウィンドウのプレビュー", "zh": "窗口预览" },
+          "name": { "ko": "Windows 기본", "en": "Windows default", "ja": "Windows 標準", "zh": "Windows 默认" },
           "picture": {
             "shapes": [
               { "box": [3, 7, 66, 30], "r": 6, "alpha": 0.18 },
@@ -32,7 +32,7 @@
           }
         },
         "icons": {
-          "name": { "ko": "앱 아이콘", "en": "App icons", "ja": "アプリアイコン", "zh": "应用图标" },
+          "name": { "ko": "Bloom 아이콘", "en": "Bloom icons", "ja": "Bloom アイコン", "zh": "Bloom 图标" },
           "picture": {
             "shapes": [
               { "box": [3, 11, 66, 22], "r": 6, "alpha": 0.18 },
@@ -44,7 +44,7 @@
             ]
           }
         },
-        "previews": { "name": { "ko": "창 미리보기", "en": "Window previews", "ja": "ウィンドウプレビュー", "zh": "窗口预览" } }
+        "previews": { "name": { "ko": "Bloom 미리보기", "en": "Bloom previews", "ja": "Bloom プレビュー", "zh": "Bloom 预览" } }
       }
     },
     "switcher.iconSize": {
