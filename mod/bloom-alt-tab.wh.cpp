@@ -480,16 +480,22 @@ constexpr float kDewRadius = 16, kDewCard = 12, kDewIconCorner = 14.f / 64;
 
 // ---- windows to list -------------------------------------------------------------------
 
-bool IsAltTabWindow(HWND w, HWND self) {
-    if (w == self || !IsWindowVisible(w)) return false;
+// A tool window (or one that never takes focus) not marked as an app window: never listed itself.
+bool IsToolOnly(HWND w) {
     LONG_PTR ex = GetWindowLongPtrW(w, GWL_EXSTYLE);
-    bool app = ex & WS_EX_APPWINDOW;
-    if (!app && (ex & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE))) return false;
-    // Windows' rule: from the root owner down the visible last-active popups lands here.
+    return !(ex & WS_EX_APPWINDOW) && (ex & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE));
+}
+
+bool IsAltTabWindow(HWND w, HWND self) {
+    if (w == self || !IsWindowVisible(w) || IsToolOnly(w)) return false;
+    bool app = GetWindowLongPtrW(w, GWL_EXSTYLE) & WS_EX_APPWINDOW;
+    // Windows' rule: from the root owner down the visible last-active popups lands here. A visible popup that is
+    // never listed itself (Unity's floating editor panels are tool windows) leaves its owner standing, so the app
+    // still shows once.
     HWND walk = GetAncestor(w, GA_ROOTOWNER);
     for (HWND next; (next = GetLastActivePopup(walk)) != walk;) {
         if (IsWindowVisible(next)) {
-            walk = next;
+            if (!IsToolOnly(next)) walk = next;
             break;
         }
         walk = next;
