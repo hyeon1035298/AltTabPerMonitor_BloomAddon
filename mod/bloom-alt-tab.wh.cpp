@@ -924,7 +924,7 @@ class Switcher {
     std::vector<Shape> shapes_;
 };
 
-// Thread messages from the hook thread to the switcher's thread.
+// Messages from the hook thread to the switcher's thread, through its message window.
 enum : UINT {
     kStart = WM_APP + 1,  // wParam: 1 back (Shift), lParam: 1 Win held
     kStep,                // wParam: steps as int, lParam: 1 by rows
@@ -2138,8 +2138,16 @@ void Switcher::DropClosed() {
 HANDLE g_uiThread, g_hookThread;
 DWORD g_uiThreadId, g_hookThreadId;
 HANDLE g_ready;
+// The switcher thread's message-only window, there from before the hook starts until the
+// thread ends. Messages go to it rather than to the thread: a modal loop on that thread
+// (the shell calls in IconFor) hands window messages on but drops thread messages, which
+// would lose an Esc, a Delete or the stop.
+HWND g_uiWindow;
+constexpr wchar_t kQueueClassName[] = L"AltTabPerMonitor.Queue";
 
+// To the thread itself only when its window could not be made.
 bool Post(UINT msg, WPARAM wp = 0, LPARAM lp = 0) {
+    if (HWND w = g_uiWindow) return PostMessageW(w, msg, wp, lp);
     DWORD id = g_uiThreadId;
     return id && PostThreadMessageW(id, msg, wp, lp);
 }
@@ -2220,6 +2228,48 @@ DWORD WINAPI HookThread(void*) {
     return 0;
 }
 
+// The switcher's messages, from its window or, without one, the thread's queue.
+void OnUiMessage(Switcher& switcher, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+        case kStart:
+            switcher.Start(wp != 0, lp != 0);
+            break;
+        case kStep:
+            if (switcher.IsOpen()) {
+                switcher.Step(static_cast<int>(wp) * (lp ? switcher.Cols() : 1));
+            }
+            break;
+        case kCommit:
+            if (switcher.IsOpen()) switcher.Commit(-1);
+            break;
+        case kCancel:
+            if (switcher.IsOpen()) switcher.Cancel();
+            break;
+        case kClose:
+            if (switcher.IsOpen()) switcher.CloseSelected();
+            break;
+    }
+}
+
+LRESULT CALLBACK QueueProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_NCCREATE) {
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA,
+                          reinterpret_cast<LONG_PTR>(reinterpret_cast<CREATESTRUCTW*>(lp)->lpCreateParams));
+    }
+    // The stop may come inside a modal loop: WM_QUIT ends that loop first, then the
+    // thread's own.
+    if (msg == kStopUi) {
+        PostQuitMessage(0);
+        return 0;
+    }
+    auto* switcher = reinterpret_cast<Switcher*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (switcher && msg >= kStart && msg <= kClose) {
+        OnUiMessage(*switcher, msg, wp, lp);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
 DWORD WINAPI UiThread(void*) {
     SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
@@ -2234,6 +2284,14 @@ DWORD WINAPI UiThread(void*) {
         SetWinEventHook(EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZESTART, nullptr,
                         OnWindowEvent, 0, 0, WINEVENT_OUTOFCONTEXT),
     };
+    HINSTANCE module = reinterpret_cast<HINSTANCE>(&__ImageBase);
+    WNDCLASSEXW wc{sizeof(wc)};
+    wc.lpfnWndProc = QueueProc;
+    wc.hInstance = module;
+    wc.lpszClassName = kQueueClassName;
+    RegisterClassExW(&wc);
+    g_uiWindow = CreateWindowExW(0, kQueueClassName, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, module, &switcher);
+    if (!g_uiWindow) Wh_Log(L"message window failed: %u", GetLastError());
     MSG msg;
     PeekMessageW(&msg, nullptr, 0, 0, PM_NOREMOVE);  // the queue the hook posts to
     SetEvent(g_ready);
@@ -2243,33 +2301,16 @@ DWORD WINAPI UiThread(void*) {
             continue;
         }
         if (msg.message == kStopUi) break;
-        switch (msg.message) {
-            case kStart:
-                switcher.Start(msg.wParam != 0, msg.lParam != 0);
-                break;
-            case kStep:
-                if (switcher.IsOpen()) {
-                    switcher.Step(static_cast<int>(msg.wParam) *
-                                  (msg.lParam ? switcher.Cols() : 1));
-                }
-                break;
-            case kCommit:
-                if (switcher.IsOpen()) switcher.Commit(-1);
-                break;
-            case kCancel:
-                if (switcher.IsOpen()) switcher.Cancel();
-                break;
-            case kClose:
-                if (switcher.IsOpen()) switcher.CloseSelected();
-                break;
-        }
+        OnUiMessage(switcher, msg.message, msg.wParam, msg.lParam);
     }
+    if (HWND w = std::exchange(g_uiWindow, nullptr)) DestroyWindow(w);
     for (HWINEVENTHOOK h : events) {
         if (h) UnhookWinEvent(h);
     }
     std::vector<HWND>().swap(g_used);
     switcher.Stop();
-    UnregisterClassW(kClassName, reinterpret_cast<HINSTANCE>(&__ImageBase));
+    UnregisterClassW(kClassName, module);
+    UnregisterClassW(kQueueClassName, module);
     g_active = false;
     if (SUCCEEDED(com)) CoUninitialize();
     return 0;
@@ -2285,9 +2326,9 @@ HANDLE StartThread(LPTHREAD_START_ROUTINE proc, DWORD* id) {
     return thread;
 }
 
-void StopThread(HANDLE& thread, DWORD& id, UINT quit) {
+void StopThread(HANDLE& thread, DWORD& id, UINT quit, HWND window = nullptr) {
     if (!thread) return;
-    PostThreadMessageW(id, quit, 0, 0);
+    if (!window || !PostMessageW(window, quit, 0, 0)) PostThreadMessageW(id, quit, 0, 0);
     WaitForSingleObject(thread, 5000);
     CloseHandle(thread);
     thread = nullptr;
@@ -2296,7 +2337,7 @@ void StopThread(HANDLE& thread, DWORD& id, UINT quit) {
 
 void Stop() {
     StopThread(g_hookThread, g_hookThreadId, WM_QUIT);
-    StopThread(g_uiThread, g_uiThreadId, kStopUi);
+    StopThread(g_uiThread, g_uiThreadId, kStopUi, g_uiWindow);
 }
 
 void Start() {
