@@ -720,10 +720,13 @@ bool IsHostProcess(const std::wstring& path) {
 
 // Brings a window to the front. Explorer did not get the key itself (the hook did), so
 // Windows may refuse it the foreground; joined to the front window's input it may take it.
+// Not joined when the front window does not answer within 30 ms (a program that has stopped
+// responding): taking the foreground while joined would wait on it, holding this thread.
 void Activate(HWND w, bool alttab) {
     HWND front = GetForegroundWindow();
     DWORD me = GetCurrentThreadId(), theirs = front ? GetWindowThreadProcessId(front, nullptr) : 0;
-    bool joined = theirs && theirs != me && AttachThreadInput(me, theirs, TRUE);
+    bool joined = theirs && theirs != me && SendMessageTimeoutW(front, WM_NULL, 0, 0, SMTO_ABORTIFHUNG, 30, nullptr) &&
+                  AttachThreadInput(me, theirs, TRUE);
     if (alttab) {
         SwitchToThisWindow(w, TRUE);  // as Alt+Tab: restores it, then its last active popup
     } else {
