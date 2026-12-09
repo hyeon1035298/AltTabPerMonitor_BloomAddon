@@ -931,7 +931,7 @@ class Switcher {
 // Messages from the hook thread to the switcher's thread, through its message window.
 enum : UINT {
     kStart = WM_APP + 1,  // wParam: 1 back (Shift), lParam: 1 Win held
-    kStep,                // wParam: steps as int, lParam: 1 by rows
+    kStep,                // wParam: steps as int, lParam: 1 by rows, 2 from Tab
     kCommit,
     kCancel,
     kClose,  // the selected window
@@ -2177,7 +2177,7 @@ bool OnKey(WPARAM msg, const KBDLLHOOKSTRUCT& k) {
         // With Alt up the switcher is on its way out: the Tab reaches the program in front,
         // as the keys below do.
         if (!Down(VK_MENU)) return false;
-        Post(kStep, static_cast<WPARAM>(Down(VK_SHIFT) ? -1 : 1));
+        Post(kStep, static_cast<WPARAM>(Down(VK_SHIFT) ? -1 : 1), 2);
         return true;
     }
     if (!g_active) return false;
@@ -2243,10 +2243,11 @@ void OnUiMessage(Switcher& switcher, UINT msg, WPARAM wp, LPARAM lp) {
             break;
         case kStep:
             if (switcher.IsOpen()) {
-                switcher.Step(static_cast<int>(wp) * (lp ? switcher.Cols() : 1));
-            } else if (Down(VK_MENU)) {
+                switcher.Step(static_cast<int>(wp) * ((lp & 1) ? switcher.Cols() : 1));
+            } else if ((lp & 2) && Down(VK_MENU)) {
                 // A second Alt+Tab pressed before the first one's switch was done: the hook
                 // still saw the switcher on and sent its Tab as a step, so it starts one.
+                // Only a Tab does: an arrow key is not a way to open it.
                 // Set first, as the hook does, so that the next Tab steps it.
                 g_active = true;
                 switcher.Start(static_cast<int>(wp) < 0, Down(VK_LWIN) || Down(VK_RWIN));
