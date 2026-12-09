@@ -2170,6 +2170,9 @@ bool OnKey(WPARAM msg, const KBDLLHOOKSTRUCT& k) {
             }
             return true;
         }
+        // With Alt up the switcher is on its way out: the Tab reaches the program in front,
+        // as the keys below do.
+        if (!Down(VK_MENU)) return false;
         Post(kStep, static_cast<WPARAM>(Down(VK_SHIFT) ? -1 : 1));
         return true;
     }
