@@ -931,7 +931,7 @@ class Switcher {
 // Messages from the hook thread to the switcher's thread, through its message window.
 enum : UINT {
     kStart = WM_APP + 1,  // wParam: 1 back (Shift), lParam: 1 Win held
-    kStep,                // wParam: steps as int, lParam: 1 by rows, 2 from Tab
+    kStep,                // wParam: steps as int, lParam: 1 by rows, 2 from a Tab without Ctrl
     kCommit,
     kCancel,
     kClose,  // the selected window
@@ -2177,7 +2177,9 @@ bool OnKey(WPARAM msg, const KBDLLHOOKSTRUCT& k) {
         // With Alt up the switcher is on its way out: the Tab reaches the program in front,
         // as the keys below do.
         if (!Down(VK_MENU)) return false;
-        Post(kStep, static_cast<WPARAM>(Down(VK_SHIFT) ? -1 : 1), 2);
+        // Ctrl is read now, as the start rule above reads it: a Tab pressed with Ctrl down
+        // steps an open switcher but must not start one, even if Ctrl is let go first.
+        Post(kStep, static_cast<WPARAM>(Down(VK_SHIFT) ? -1 : 1), Down(VK_CONTROL) ? 0 : 2);
         return true;
     }
     if (!g_active) return false;
