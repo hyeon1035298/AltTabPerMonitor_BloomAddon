@@ -2243,6 +2243,12 @@ void OnUiMessage(Switcher& switcher, UINT msg, WPARAM wp, LPARAM lp) {
         case kStep:
             if (switcher.IsOpen()) {
                 switcher.Step(static_cast<int>(wp) * (lp ? switcher.Cols() : 1));
+            } else if (Down(VK_MENU)) {
+                // A second Alt+Tab pressed before the first one's switch was done: the hook
+                // still saw the switcher on and sent its Tab as a step, so it starts one.
+                // Set first, as the hook does, so that the next Tab steps it.
+                g_active = true;
+                switcher.Start(static_cast<int>(wp) < 0, Down(VK_LWIN) || Down(VK_RWIN));
             }
             break;
         case kCommit:
