@@ -2244,10 +2244,11 @@ void OnUiMessage(Switcher& switcher, UINT msg, WPARAM wp, LPARAM lp) {
         case kStep:
             if (switcher.IsOpen()) {
                 switcher.Step(static_cast<int>(wp) * ((lp & 1) ? switcher.Cols() : 1));
-            } else if ((lp & 2) && Down(VK_MENU)) {
+            } else if ((lp & 2) && Down(VK_MENU) && !Down(VK_CONTROL)) {
                 // A second Alt+Tab pressed before the first one's switch was done: the hook
                 // still saw the switcher on and sent its Tab as a step, so it starts one.
-                // Only a Tab does: an arrow key is not a way to open it.
+                // Only a Tab does: an arrow key is not a way to open it. With Ctrl down it
+                // is Windows' own switcher's key (or AltGr), which the hook never starts on.
                 // Set first, as the hook does, so that the next Tab steps it.
                 g_active = true;
                 switcher.Start(static_cast<int>(wp) < 0, Down(VK_LWIN) || Down(VK_RWIN));
