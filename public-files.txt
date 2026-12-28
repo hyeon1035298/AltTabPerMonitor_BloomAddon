@@ -11,8 +11,10 @@ names-en.tsv                     English text of the settings page
 settings.easy.json               how Bloom's settings page words and draws the settings
 mod/alt-tab-per-monitor.wh.cpp   the Windhawk mod 1.2.1, unchanged (MIT)
 mod/bloom-alt-tab.wh.cpp         the add-on's mod: grouped settings, icon switcher
-mod/dew-glass.h                  the glass under the switcher's panel in the Dew style
+mod/switcher-glass.h             the glass under the switcher's panel
 build.sh                         builds with PillTaskbar_BloomAddon's tools
+tools/switcher-host.cpp          draws the switcher into pictures and checks its layout, with no window
+tools/switcher-host.sh           builds and runs it
 public-files.txt                 this list
 .github/workflows/build.yml      CI build and release zip
 .gitignore                       keeps build output out

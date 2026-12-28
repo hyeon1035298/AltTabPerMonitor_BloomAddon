@@ -5,13 +5,13 @@ switcher.style=windows	Windows default
 switcher.style=previews	Bloom previews
 switcher.style=icons	Bloom icons
 switcher.iconSize	Size
-switcher.iconSize#about	Only applies to Bloom previews and Bloom icons
+switcher.iconSize#about	Only applies to Bloom previews and Bloom icons	Bloom プレビューと Bloom アイコンにのみ適用されます	仅适用于 Bloom 预览和 Bloom 图标
 switcher.iconSize=small	Small
 switcher.iconSize=medium	Normal
 switcher.iconSize=large	Large
 switcher.iconSize=huge	Extra large
 switcher.titles	Window titles
-switcher.titles#about	Only applies to Bloom previews and Bloom icons
+switcher.titles#about	Only applies to Bloom previews and Bloom icons	Bloom プレビューと Bloom アイコンにのみ適用されます	仅适用于 Bloom 预览和 Bloom 图标
 switcher.titles=none	Hidden
 switcher.titles=selected	Selected window only
 switcher.titles=all	All
@@ -32,9 +32,13 @@ monitor.winAltTabWindows=allMonitors	Windows on all monitors
 monitor.winAltTabWindows=cursorMonitorExceptPrimary	Windows on monitor with cursor, or all windows on primary monitor
 group:pill	Appearance
 pill.theme	Theme
-pill.theme#about	Light or dark theme for Bloom previews and Bloom icons. Follows Bloom's theme when used as a Bloom add-on
-pill.theme=system	Windows app theme
+pill.theme#about	Light or dark theme for Bloom previews and Bloom icons. Follows Bloom's theme when used as a Bloom add-on	Bloom プレビューと Bloom アイコンのライトとダークテーマです。Bloom アドオンとして使う場合は Bloom のテーマに従います	Bloom 预览和 Bloom 图标的浅色或深色主题。作为 Bloom 插件使用时，跟随 Bloom 主题
+pill.theme=system	Windows app theme	Windows アプリのテーマ	Windows 应用主题
 pill.theme=dark	Dark
 pill.theme=light	Light
-pill.glass	Glass effect
-pill.glass#about	When enabled, the switcher panel is slightly translucent; when disabled, it uses a solid theme color. When used as a Bloom add-on, it follows Bloom's glass effect
+pill.glass	Glass effect	ガラス効果	毛玻璃效果
+pill.glass#about	When enabled, the switcher panel is slightly translucent; when disabled, it uses a solid theme color. When used as a Bloom add-on, it follows Bloom's glass effect	オンにするとスイッチャーの背景が少し透け、オフにするとテーマ色で塗りつぶされます。Bloom アドオンとして使う場合は Bloom のガラス効果に従います	开启后切换器面板会微微透出背景，关闭后则以主题色纯色填充。作为 Bloom 插件使用时，跟随 Bloom 的毛玻璃效果
+pill.uiStyle	Style
+pill.uiStyle#about	Follows Bloom's style when used as a Bloom add-on	Bloom アドオンとして使う場合は Bloom のスタイルに従います	作为 Bloom 插件使用时，跟随 Bloom 风格
+pill.uiStyle=default	Default
+pill.uiStyle=dew	Glass

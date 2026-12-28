@@ -72,6 +72,12 @@
   - glass: true
     $name: 유리 효과
     $description: 켜면 전환기 판 뒤가 살짝 비치고, 끄면 테마 색으로 꽉 칠해집니다. Bloom 애드온으로 쓰면 Bloom의 유리 효과를 따릅니다
+  - uiStyle: default
+    $name: 스타일
+    $description: Bloom 애드온으로 쓰면 Bloom의 스타일을 따릅니다
+    $options:
+    - default: 기본
+    - dew: 글래스
   $name: 모양
 */
 // ==/WindhawkModSettings==
@@ -86,12 +92,11 @@
 // Alt+Shift+Tab and Win+Alt+Tab (Ctrl+Alt+Tab stays Windows') and hands every key to a
 // second thread that lists the windows, draws them and switches. While an elevated window
 // is in front the hook gets no keys, and Windows' switcher comes as before. It shows the
-// windows as live previews (DWM thumbnails) or as app icons, on a panel with Bloom's G2
-// corners drawn on a see-through window, in the order they were used. The window under the
-// mouse has a close button. The look is Bloom's: its colors and the accent picked in Bloom,
-// Segoe UI, and in Bloom's 이슬 (Dew) style a frosted glass panel (what is behind it shows
-// blurred, dew-glass.h) with the chosen window on a light square. It holds memory only
-// while it is open (see Switcher), apart from the order of use (g_used).
+// windows as live previews (DWM thumbnails) or as app icons, on a panel drawn on a see-through
+// window over a glass that blurs what is behind (switcher-glass.h), in the order they were used. The
+// window under the mouse has a close button. The look is Bloom's: its theme (기본 or
+// 글래스) with the colors, lines, corners and margins of bloom_look.h, light or dark, in Segoe UI. It
+// holds memory only while it is open (see Switcher), apart from the order of use (g_used).
 
 #include <appmodel.h>
 #include <d2d1_1.h>
@@ -111,18 +116,16 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
-#include <optional>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
-#include <winrt/Windows.Data.Json.h>
 #include <winrt/Windows.Foundation.h>
-#include <winrt/Windows.UI.ViewManagement.h>
 
-#include "bloom_accent.h"
-#include "dew-glass.h"
+#include "bloom_settings.h"
+#include "switcher-glass.h"
 
 // Included first so that the renaming below reaches only the mod's own code.
 #include <windhawk_utils.h>
@@ -153,19 +156,16 @@ enum class Style { windows, previews, icons };
 enum class Titles { none, selected, all };
 enum class Theme { system, dark, light };
 
-// By "switcher.iconSize": icons in pixels, previews as the height of their box.
-constexpr int kIconSizes[] = {32, 48, 64, 96};
-constexpr int kPreviewHeights[] = {104, 144, 192, 256};
-
 struct Options {
     Style style = Style::windows;
-    int size = 1;  // small, medium, large, huge
+    int size = 1;  // small, medium, large, huge: the place in the tables below by "switcher.iconSize"
     Titles titles = Titles::selected;
     Theme theme = Theme::system;
     bool glass = true;
+    bloom::Style look = bloom::Style::kDefault;  // Bloom's theme, "pill.uiStyle"
 };
 
-SRWLOCK g_optionsLock = SRWLOCK_INIT;
+std::mutex g_optionsLock;
 Options g_options;
 
 bool Is(PCWSTR value, PCWSTR expected) {
@@ -189,14 +189,15 @@ Options ReadOptions() {
     o.theme = Is(v, L"dark") ? Theme::dark : Is(v, L"light") ? Theme::light : Theme::system;
     Wh_FreeStringSetting(v);
     o.glass = Wh_GetIntSetting(L"pill.glass") != 0;
+    v = Wh_GetStringSetting(L"pill.uiStyle");
+    o.look = bloom::StyleOf(std::wstring_view(v));
+    Wh_FreeStringSetting(v);
     return o;
 }
 
 Options CurrentOptions() {
-    AcquireSRWLockShared(&g_optionsLock);
-    Options o = g_options;
-    ReleaseSRWLockShared(&g_optionsLock);
-    return o;
+    std::lock_guard lock(g_optionsLock);
+    return g_options;
 }
 
 DWORD PersonalizeValue(PCWSTR name, DWORD fallback) {
@@ -212,223 +213,31 @@ bool DarkTheme(Theme theme) {
     return PersonalizeValue(L"AppsUseLightTheme", 0) == 0;
 }
 
-// ---- Bloom's look ---------------------------------------------------------------------
+// ---- Bloom's look ----------------------------------------------------------------------
 
-// Bloom's tokens (Ui/Theme/Palette.cs): zinc grays, and an accent used only for what is
-// on (the chosen window). The accent here is Bloom's default rose; each opening puts in
-// the one picked in Bloom (CurrentAccent).
-struct Look {
-    bool dark;
-    uint32_t solid, text, selected, hover, accent;
-    uint32_t plate;  // under the icon of a window that gives no preview
-    // The close button: Bloom's button, its edge, and its red, kept for what cannot be
-    // undone, under the mouse; the cross on the red is white in both themes.
-    uint32_t button, edge, danger;
-    COLORREF border;  // the panel's hairline
-};
-constexpr Look kDark{true,       0xFF18181B, 0xFFECEDEE, 0x1AFFFFFF, 0x14FFFFFF,
-                     bloom::kDefaultAccent.dark,
-                     0x14FFFFFF, 0xFF3F3F46, 0x26FFFFFF, 0xFFC62F35, RGB(0x35, 0x2E, 0x31)};
-constexpr Look kLight{false,      0xFFF4F4F5, 0xFF11181C, 0x1A111111, 0x14111111,
-                      bloom::kDefaultAccent.light,
-                      0x14111111, 0xFFFFFFFF, 0x26111111, 0xFFDC3E42, RGB(0xD9, 0xD2, 0xD5)};
-constexpr uint32_t kDangerInk = 0xFFFFFFFF;
-
-// ---- 이슬 (Dew) -----------------------------------------------------------------------
-
-// Bloom's other style, 이슬 (Dew): one frosted glass panel under a dark outer line, with a
-// rim lit from above and a deep soft shadow, and the chosen window on a light raised
-// square in place of the accent's outline. The values are those of Bloom's own 이슬 glass
-// (Ui/Theme/DewLook.cs). Which style is on is read with the accent (BloomLook below).
-// The light theme's hover is fainter than the default style's: the chosen window's square
-// is near the panel's own color there, and the window under the mouse is not to stand out
-// more than it.
-constexpr Look kDewDark{true,       0xFF202025, 0xFFECEDEE, 0x29FFFFFF, 0x14FFFFFF,
-                        bloom::kDefaultAccent.dark,
-                        0x14FFFFFF, 0xFF3F3F46, 0x26FFFFFF, 0xFFC62F35, 0};
-constexpr Look kDewLight{false,      0xFFF2F2F6, 0xFF11181C, 0xBDFAFAFA, 0x0A111111,
-                         bloom::kDefaultAccent.light,
-                         0x14111111, 0xFFFAFAFA, 0x26111111, 0xFFDC3E42, 0};
-
-// A soft shadow as CSS writes one: its color, how far down it falls and its blur, in DIPs.
-struct Shadow {
-    uint32_t color;
-    float drop, blur;
-};
-
-// What 이슬 draws that the default style has nothing like.
-struct Dew {
-    uint32_t tint;                       // the panel's alpha over its glass (the frost)
-    uint32_t edge;                       // the dark line round the panel
-    uint32_t rimTop, rimMid, rimBottom;  // the rim inside it, brightest at the top
-    Shadow deep, close;                  // the panel's two shadows
-    uint32_t lift;                       // the chosen cell: the light along its top,
-    uint32_t line;                       // its hairline (0: none)
-    Shadow cast;                         // and the shadow it casts on the panel
-};
-constexpr Dew kDewDarkGlass{0xB8,       0x8C040408, 0x3DFFFFFF, 0x12FFFFFF, 0x0AFFFFFF,
-                            {0x80060414, 28, 70}, {0x4D060414, 2, 8}, 0x38FFFFFF, 0,
-                            {0x42040408, 2, 8}};
-constexpr Dew kDewLightGlass{0xBD,       0x21111111, 0xF0F8F8F8, 0x80F8F8F8, 0x4DF8F8F8,
-                             {0x3828183C, 28, 70}, {0x1F28183C, 2, 8}, 0xF2F9F9F9, 0x12111111,
-                             {0x1F28183C, 2, 8}};
-// Where the rim's middle color sits down the panel (0 top, 1 bottom).
-constexpr float kDewRimMid = 0.35f;
-
-// ---- Bloom's accent and style ---------------------------------------------------------
-
-// Bloom keeps its accent in its settings.json ("accent": a preset, or "custom" with
-// "accentCustom" #RRGGBB, the light theme's color) and does not hand it to add-ons, so it
-// is read from there with Bloom's own pairs (bloom_accent.h). Without Bloom's settings the
-// Windows accent is used. The style is in the same file ("uiStyle":
-// "dew" for 이슬; any other word, a file without the key and no Bloom are the default),
-// and so is how much 이슬's glass lets through (유리 투명도, "glassTransparency").
-using bloom::AccentPair;
-
-std::optional<std::wstring> ReadUtf8File(const std::wstring& path, DWORD maxBytes) {
-    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ,
-                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-                              OPEN_EXISTING, 0, nullptr);
-    if (file == INVALID_HANDLE_VALUE) return std::nullopt;
-    LARGE_INTEGER size{};
-    std::string bytes;
-    DWORD read = 0;
-    bool ok = GetFileSizeEx(file, &size) && size.QuadPart <= maxBytes;
-    if (ok) {
-        bytes.resize(static_cast<size_t>(size.QuadPart));
-        ok = bytes.empty() || (ReadFile(file, bytes.data(), static_cast<DWORD>(bytes.size()),
-                                        &read, nullptr) &&
-                               read == bytes.size());
-    }
-    CloseHandle(file);
-    if (!ok) return std::nullopt;
-    int n = MultiByteToWideChar(CP_UTF8, 0, bytes.data(), static_cast<int>(bytes.size()),
-                                nullptr, 0);
-    std::wstring text(n, L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, bytes.data(), static_cast<int>(bytes.size()), text.data(),
-                        n);
-    if (!text.empty() && text[0] == 0xFEFF) text.erase(0, 1);
-    return text;
-}
-
-std::optional<AccentPair> AskWindowsAccent() {
-    try {
-        using winrt::Windows::UI::ViewManagement::UIColorType;
-        winrt::Windows::UI::ViewManagement::UISettings ui;
-        auto argb = [](winrt::Windows::UI::Color c) {
-            return static_cast<uint32_t>(c.A) << 24 | c.R << 16 | c.G << 8 | c.B;
-        };
-        return AccentPair{argb(ui.GetColorValue(UIColorType::AccentLight2)),
-                          argb(ui.GetColorValue(UIColorType::AccentDark1))};
-    } catch (...) {
-        return std::nullopt;
-    }
-}
-
-// The shades Windows keeps of its accent, as a stamp of it: they change when the accent does.
-struct AccentStamp {
-    BYTE bytes[64];
-    DWORD size = 0;  // 0: not there to read
-    bool operator==(const AccentStamp& o) const {
-        return size == o.size && memcmp(bytes, o.bytes, size) == 0;
-    }
-};
-
-AccentStamp ReadAccentStamp() {
-    AccentStamp stamp;
-    DWORD size = sizeof(stamp.bytes);
-    if (RegGetValueW(HKEY_CURRENT_USER,
-                     L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Accent",
-                     L"AccentPalette", RRF_RT_REG_BINARY, nullptr, stamp.bytes,
-                     &size) == ERROR_SUCCESS) {
-        stamp.size = size;
-    }
-    return stamp;
-}
-
-// How long an answer of Windows' stands while its stamp stays the same: with the stamp
-// there to read this only catches a change the stamp would not show, without it this is
-// all that asks again.
-constexpr ULONGLONG kWindowsAccentMs = 10 * 60 * 1000, kWindowsAccentBlindMs = 30 * 1000;
-
-// The Windows accent, on the switcher's thread. Asking Windows makes a UISettings, a WinRT
-// object, so the answer is kept and asked for again only once the stamp changed or the
-// time above passed; a failed answer is not kept.
-AccentPair WindowsAccent() {
-    static std::optional<AccentPair> known;
-    static AccentStamp seen;
-    static ULONGLONG askedAt = 0;
-    AccentStamp stamp = ReadAccentStamp();
-    ULONGLONG now = GetTickCount64();
-    if (known && stamp == seen &&
-        now - askedAt < (stamp.size ? kWindowsAccentMs : kWindowsAccentBlindMs)) {
-        return *known;
-    }
-    known = AskWindowsAccent();
-    seen = stamp;
-    askedAt = now;
-    return known.value_or(bloom::kDefaultAccent);
-}
-
-// What an opening takes from Bloom's settings.json.
+// The appearance for one opening. Bloom supplies the style through pill.uiStyle; its file supplies
+// the transparency and accent. Keep the last good pair if the file is being written, and try it again next time.
 struct BloomLook {
-    AccentPair accent = bloom::kDefaultAccent;
-    bool dew = false;  // the style is 이슬
-    int see = 30;      // 유리 투명도, 15 to 75
+    bloom::Style style = bloom::Style::kDefault;
+    int see = bloom::kOwnSee, cards = bloom::kOwnCards;
+    bloom::AccentPair accent = bloom::kDefaultAccent;
 };
 
-BloomLook ReadBloomLook(const std::wstring& path) {
-    BloomLook look;
-    bool read = false;
-    if (auto text = ReadUtf8File(path, 4 * 1024 * 1024)) {
-        try {
-            winrt::Windows::Data::Json::JsonObject o{nullptr};
-            if (winrt::Windows::Data::Json::JsonObject::TryParse(*text, o)) {
-                auto key = std::wstring(
-                    o.GetNamedString(bloom::kSettingsAccent, bloom::kAccentPresets[0].key));
-                auto custom = std::wstring(o.GetNamedString(bloom::kSettingsAccentCustom, L""));
-                look.accent = bloom::ResolveAccent(key, custom).value_or(bloom::kDefaultAccent);
-                read = true;
-                // Last, so that a value of the wrong kind costs what was read before it
-                // nothing.
-                look.dew = o.GetNamedString(L"uiStyle", L"") == L"dew";
-                look.see =
-                    static_cast<int>(std::lround(o.GetNamedNumber(L"glassTransparency", 30)));
-            }
-        } catch (...) {
+BloomLook CurrentBloomLook(bloom::Style style) {
+    static bloom::PrefsFile file;  // switcher thread
+    static BloomLook values;
+    if (file.Changed()) {
+        if (auto prefs = file.Read()) {
+            values.see = prefs->see;
+            values.cards = prefs->cards;
+            values.accent = prefs->accent;
         }
     }
-    if (!read) look.accent = WindowsAccent();
-    return look;
+    values.style = style;
+    return values;
 }
 
-// The accent and style for one opening, on the switcher's thread. Bloom's file is read
-// again only when its time changed, so a color or a style picked in Bloom shows from the
-// next Alt+Tab on; all that is kept between openings is the file's path and time, the two
-// colors, the style and its glass's setting, and Windows' own accent with its stamp
-// (WindowsAccent).
-BloomLook CurrentBloomLook() {
-    static FILETIME seen{};
-    static BloomLook look;
-    static std::wstring path;  // asked of the shell once; empty while that failed
-    if (path.empty()) path = bloom::SettingsPath();
-    WIN32_FILE_ATTRIBUTE_DATA data{};
-    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &data)) {
-        seen = {};
-        return look = {WindowsAccent()};  // no Bloom: follow Windows as it changes
-    }
-    if (CompareFileTime(&data.ftLastWriteTime, &seen) != 0) {
-        seen = data.ftLastWriteTime;
-        look = ReadBloomLook(path);
-    }
-    return look;
-}
-
-// With glass on the default style's panel lets 5 % of what is behind through, unblurred,
-// so more would cost the icons and titles their contrast. 이슬's panel has a glass under it
-// that blurs what is behind (Dew::tint, ShowGlass), from the Windows that draws one for a
-// program's own window (11 22H2) on.
-constexpr uint32_t kGlassAlpha = 0xF2;
+// The first Windows (11 22H2) that draws a glass for a program's own window (ShowGlass). Below it the panel is solid.
 constexpr DWORD kGlassBuild = 22621;
 
 DWORD WindowsBuild() {
@@ -448,35 +257,42 @@ D2D1_COLOR_F Color(uint32_t argb) {
             (argb >> 24) / 255.f};
 }
 
-// Sizes in DIPs.
-constexpr float kPanelPad = 10, kGap = 6, kItemPad = 12, kRadius = 11, kRing = 2;
-// Window titles grow with "switcher.iconSize", in Bloom's type sizes (12 at medium), each
-// on a line 4/3 of its size. With every title shown a cell is as wide as about 140 DIPs
-// are at 12.
-constexpr float kFontSizes[] = {11, 12, 14, 16};
-constexpr float kTitleGap = 8, kAllTitlesWidth = 140.f / 12;
-// Previews: the box a thumbnail fits in is 16:10; the title above it after an icon as tall
-// as its line.
-constexpr float kPreviewPad = 6, kPreviewGap = 12, kFallbackIcon = 48;
-// The close button: its size by "switcher.iconSize", in a preview's title row as tall as
-// the row allows; its inset from a cell's corner; its cross.
-constexpr float kButtonSizes[] = {16, 18, 20, 22};
-constexpr float kButtonInset = 4, kButtonGrace = 2, kCrossArm = 0.4f, kCrossWidth = 1.5f;
+// ---- the layout ------------------------------------------------------------------------
 
-// The spacing a style lays the panel out with.
-struct Metrics {
-    float padX, padY;         // the panel's padding round the icon cells,
-    float previewsPad;        // and round the preview cells
-    float gap;                // between icon cells
-    float itemPad;            // round an icon in its cell
-    float nameGap, nameDrop;  // above and below the chosen window's name under the icons
-};
-constexpr Metrics kMetrics{kPanelPad, kPanelPad, kPanelPad, kGap, kItemPad, kTitleGap + 2, 2};
-// 이슬: the panel has one corner radius whatever is in it, and a chosen icon's square takes
-// its corner from the icon: an app icon's own rounding (14 of 64) plus the padding round
-// it, so the two curves run side by side. A chosen preview's square has a card's corner.
-constexpr Metrics kDewMetrics{22, 26, 16, 12, 10, 16, 0};
-constexpr float kDewRadius = 16, kDewCard = 12, kDewIconCorner = 14.f / 64;
+// All lengths are DIPs. By "switcher.iconSize": an icon, the height of the box a preview fits in (16:10), the type of a
+// window's name and the icon beside it, and the close button on an icon's cell and on a preview.
+constexpr float kIconSizes[] = {32, 48, 64, 96};
+constexpr float kPreviewHeights[] = {104, 144, 192, 256}, kPreviewShape = 1.6f;
+constexpr float kNameType[] = {12.5f, 12.5f, 14, 14.5f}, kNameIcon[] = {16, 16, 20, 24};
+constexpr float kIconButton[] = {16, 18, 20, 22}, kPreviewButton[] = {20, 22, 24, 26};
+
+// Between two cells, both ways, and round what is in one: a picture, or an icon.
+constexpr float kCellGap = 6, kCellPad = 8, kIconPad = 10;
+// A name's line is 4/3 of its type, and lies kNameSpace after its icon.
+constexpr float kNameLine = 4.f / 3, kNameSpace = 8;
+// Previews with every name shown: above and below the name's row, and how far in from the picture's sides it begins.
+constexpr float kNameGap = 9, kNameEnd = 10, kNameInset = 2;
+// Icons with every name shown: the name's place under the icon, and a cell as wide as about 140 DIPs are at 12.
+constexpr float kIconNameGap = 8, kIconNameWidth = 140.f / 12, kIconNameInset = 6;
+// The chosen window's name under the rows: above it, from their region or from the cells themselves, and from it to the
+// panel's edge. With it the panel is at least kUnderRoom wide, so that a few small icons leave the name more room than
+// their own width.
+constexpr float kUnderGap = 12, kUnderCells = 16, kUnderEnd = 14, kUnderRoom = 260;
+constexpr float kRing = 2;  // just inside the chosen cell
+// The part of the work area that the columns and the rows of a page are counted in.
+constexpr float kRoomWide = 0.9f, kRoomHigh = 0.8f;
+
+// How strongly the pictures show of windows neither chosen nor under the mouse.
+constexpr float kOtherPictures = 0.62f;
+constexpr float kFallbackIcon = 48;  // in the box of a window that gives no preview
+// The close button's inset from its corner, how much more than it shows it takes, and its cross.
+constexpr float kButtonInset = 4, kPreviewButtonInset = 6, kButtonGrace = 2, kCrossArm = 0.4f, kCrossWidth = 1.5f;
+
+// What the windows on a page are counted by (Switcher::Count) besides their cells: the panel's margins, over and under
+// the name that stands under the rows, and more under a name in a preview's cell. A row and a page hold what these
+// leave room for, and the panel then goes round them with its look's own margins. So a window's place, and the way to
+// it, does not hang on the look.
+constexpr float kCountEdge = 15, kCountUnder = 30, kCountName = 5;
 
 // ---- windows to list -------------------------------------------------------------------
 
@@ -528,7 +344,7 @@ HMONITOR WindowMonitor(HWND w) {
 struct Entry {
     HWND hwnd;
     std::wstring title;
-    com_ptr<ID2D1Bitmap> icon;  // previews: the title's small icon
+    com_ptr<ID2D1Bitmap> icon;  // previews: the name's small icon
     com_ptr<ID2D1Bitmap> big;   // previews: in the box of a window without a thumbnail
 };
 
@@ -550,8 +366,7 @@ HWND RootOwner(HWND w) {
     return root ? root : w;
 }
 
-void CALLBACK OnWindowEvent(HWINEVENTHOOK, DWORD event, HWND w, LONG object, LONG child, DWORD,
-                            DWORD) {
+void CALLBACK OnWindowEvent(HWINEVENTHOOK, DWORD event, HWND w, LONG object, LONG child, DWORD, DWORD) try {
     if (!w || object != OBJID_WINDOW || child != CHILDID_SELF) return;
     if (GetWindowThreadProcessId(w, nullptr) == GetCurrentThreadId()) return;  // the switcher
     HWND owner = RootOwner(w);
@@ -560,6 +375,8 @@ void CALLBACK OnWindowEvent(HWINEVENTHOOK, DWORD event, HWND w, LONG object, LON
         g_used.insert(g_used.begin(), owner);
         if (g_used.size() > kUsedMax) g_used.pop_back();
     }
+} catch (...) {
+    Wh_Log(L"could not remember the foreground window");
 }
 
 std::vector<Entry> ListWindows(bool win, HWND self) {
@@ -571,35 +388,44 @@ std::vector<Entry> ListWindows(bool win, HWND self) {
     bool all = mode == WindowsToShow::allMonitors ||
                (mode == WindowsToShow::cursorMonitorExceptPrimary && cursor == primary);
 
+    struct Listed {
+        HWND window;
+        size_t rank;
+    };
     struct Ctx {
         HWND self;
         HMONITOR monitor;
-        std::vector<HWND>* out;
+        std::vector<Listed>* out;
     };
-    std::vector<HWND> windows;
+    std::vector<Listed> windows;
     Ctx ctx{self, all ? nullptr : cursor, &windows};
     // In Z order, minimized ones last.
-    EnumWindows(
-        [](HWND w, LPARAM lp) -> BOOL {
-            auto& c = *reinterpret_cast<Ctx*>(lp);
-            if (!IsAltTabWindow(w, c.self)) return TRUE;
-            if (c.monitor && WindowMonitor(w) != c.monitor) return TRUE;
-            c.out->push_back(w);
-            return TRUE;
-        },
-        reinterpret_cast<LPARAM>(&ctx));
+    if (!EnumWindows(
+            [](HWND w, LPARAM lp) -> BOOL {
+                auto& c = *reinterpret_cast<Ctx*>(lp);
+                if (!IsAltTabWindow(w, c.self)) return TRUE;
+                if (c.monitor && WindowMonitor(w) != c.monitor) return TRUE;
+                try {
+                    c.out->push_back({w, 0});
+                } catch (...) {
+                    return FALSE;
+                }
+                return TRUE;
+            },
+            reinterpret_cast<LPARAM>(&ctx)))
+        return {};
     // Then the ones used since the switcher is on, newest first. Sorted before the titles
     // are read, which may let window events through.
     std::erase_if(g_used, [](HWND w) { return !IsWindow(w); });
-    auto used = [](HWND w) {
-        return std::find(g_used.begin(), g_used.end(), RootOwner(w)) - g_used.begin();
-    };
-    std::stable_sort(windows.begin(), windows.end(),
-                     [&](HWND a, HWND b) { return used(a) < used(b); });
+    // Owners may change or disappear during the sort; the comparator's order must not.
+    for (auto& item : windows)
+        item.rank = std::find(g_used.begin(), g_used.end(), RootOwner(item.window)) - g_used.begin();
+    std::ranges::stable_sort(windows, {}, &Listed::rank);
 
     std::vector<Entry> out;
     out.reserve(windows.size());
-    for (HWND w : windows) {
+    for (const auto& item : windows) {
+        HWND w = item.window;
         wchar_t title[256];
         // Read from the window itself, never by asking: for a window of Explorer's own (a
         // folder window) GetWindowText sends WM_GETTEXT with no timeout, and one stuck on
@@ -642,19 +468,18 @@ struct IconSource {
 };
 
 std::wstring ProcessPath(DWORD pid) {
-    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    winrt::handle process{OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)};
     if (!process) return {};
     wchar_t path[MAX_PATH];
     DWORD size = ARRAYSIZE(path);
     std::wstring result;
-    if (QueryFullProcessImageNameW(process, 0, path, &size)) result.assign(path, size);
-    CloseHandle(process);
+    if (QueryFullProcessImageNameW(process.get(), 0, path, &size)) result.assign(path, size);
     return result;
 }
 
 // A packaged app in ApplicationFrameHost's frame: its id from the app's own window inside.
 std::wstring FramedAppId(HWND frame) {
-    std::wstring id;
+    wchar_t id[130]{};  // APPLICATION_USER_MODEL_ID_MAX_LENGTH
     EnumChildWindows(
         frame,
         [](HWND child, LPARAM lp) -> BOOL {
@@ -667,11 +492,9 @@ std::wstring FramedAppId(HWND frame) {
             GetWindowThreadProcessId(child, &pid);
             HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
             if (!process) return TRUE;
-            wchar_t aumid[130];  // APPLICATION_USER_MODEL_ID_MAX_LENGTH
+            auto& aumid = *reinterpret_cast<decltype(id)*>(lp);
             UINT32 length = ARRAYSIZE(aumid);
-            if (GetApplicationUserModelId(process, &length, aumid) == ERROR_SUCCESS) {
-                *reinterpret_cast<std::wstring*>(lp) = aumid;
-            }
+            if (GetApplicationUserModelId(process, &length, aumid) != ERROR_SUCCESS) aumid[0] = 0;
             CloseHandle(process);
             return FALSE;
         },
@@ -679,20 +502,27 @@ std::wstring FramedAppId(HWND frame) {
     return id;
 }
 
-// A busy program (an editor in the middle of its work) answers late: both questions share
-// 20 ms, after which its class icon, or its program's, stands in.
-HICON WindowIcon(HWND w) {
+// How long an opening waits for windows to give their icons: for one of them, and for all together.
+constexpr std::chrono::milliseconds kIconWait{20}, kIconWaitAll{40};
+
+// A busy program (an editor in the middle of its work) answers late, and on a PC with no processor time to
+// spare any program may: both questions share kIconWait, or what is left of the opening's time (`left`) when
+// that is less, after which its class icon, or its program's, stands in.
+HICON WindowIcon(HWND w, std::chrono::steady_clock::duration& left) {
     using namespace std::chrono;
-    auto until = steady_clock::now() + milliseconds(20);
+    const auto from = steady_clock::now(), until = from + std::min<steady_clock::duration>(kIconWait, left);
     DWORD_PTR icon = 0;
     for (WPARAM kind : {ICON_BIG, ICON_SMALL2}) {
-        auto left = duration_cast<milliseconds>(until - steady_clock::now()).count();
-        if (left <= 0 || !SendMessageTimeoutW(w, WM_GETICON, kind, 0, SMTO_ABORTIFHUNG,
-                                              static_cast<UINT>(left), &icon)) {
+        auto wait = duration_cast<milliseconds>(until - steady_clock::now()).count();
+        if (wait <= 0 || IsHungAppWindow(w)) break;
+        if (!SendMessageTimeoutW(w, WM_GETICON, kind, 0, SMTO_ABORTIFHUNG, static_cast<UINT>(wait), &icon)) {
+            icon = 0;
             break;
         }
-        if (icon) return reinterpret_cast<HICON>(icon);
+        if (icon) break;
     }
+    left -= steady_clock::now() - from;
+    if (icon) return reinterpret_cast<HICON>(icon);
     if ((icon = GetClassLongPtrW(w, GCLP_HICON))) return reinterpret_cast<HICON>(icon);
     return reinterpret_cast<HICON>(GetClassLongPtrW(w, GCLP_HICONSM));
 }
@@ -719,24 +549,59 @@ bool IsHostProcess(const std::wstring& path) {
 }
 
 // Brings a window to the front. Explorer did not get the key itself (the hook did), so
-// Windows may refuse it the foreground; joined to the front window's input it may take it.
-// Not joined when the front window does not answer within 500 ms (a program that has stopped
-// responding; a busy one, such as an editor at work or a slow game, answers well within it):
-// taking the foreground while joined would wait on it, holding this thread.
+// Windows may refuse it the foreground, which it gives to the program the last input came from:
+// an empty mouse event, which moves and presses nothing, makes that this one. Where Windows
+// still refuses, this thread joins the front window's input. That comes last, as it waits on
+// the front window, and not when that one does not answer within 500 ms (a program that has
+// stopped responding): taking the foreground while joined would wait on it, holding this thread.
 void Activate(HWND w, bool alttab) {
+    auto bring = [&] {
+        if (alttab) {
+            SwitchToThisWindow(w, TRUE);  // as Alt+Tab: restores it, then its last active popup
+        } else {
+            SetForegroundWindow(w);
+        }
+    };
     HWND front = GetForegroundWindow();
-    DWORD me = GetCurrentThreadId(), theirs = front ? GetWindowThreadProcessId(front, nullptr) : 0;
-    bool joined = theirs && theirs != me && SendMessageTimeoutW(front, WM_NULL, 0, 0, SMTO_ABORTIFHUNG, 500, nullptr) &&
-                  AttachThreadInput(me, theirs, TRUE);
-    if (alttab) {
-        SwitchToThisWindow(w, TRUE);  // as Alt+Tab: restores it, then its last active popup
-    } else {
-        SetForegroundWindow(w);
+    INPUT nothing{INPUT_MOUSE};
+    SendInput(1, &nothing, sizeof(nothing));
+    bring();
+    if (!front || front == w || GetForegroundWindow() != front) return;
+    DWORD me = GetCurrentThreadId(), theirs = GetWindowThreadProcessId(front, nullptr);
+    if (!theirs || theirs == me || IsHungAppWindow(front) ||
+        !SendMessageTimeoutW(front, WM_NULL, 0, 0, SMTO_ABORTIFHUNG, 500, nullptr) || GetForegroundWindow() != front ||
+        !AttachThreadInput(me, theirs, TRUE)) {
+        return;
     }
-    if (joined) AttachThreadInput(me, theirs, FALSE);
+    bring();
+    AttachThreadInput(me, theirs, FALSE);
 }
 
+// The parts of an opening or a switch, timed from the message that asked for it: a slow one leaves a line in
+// the log that tells where the time went.
+class Parts {
+public:
+    void Done(PCWSTR part) {
+        DWORD now = GetTickCount();
+        text_ += std::wstring(L", ") + part + L' ' + std::to_wstring(now - last_);
+        last_ = now;
+    }
+    ~Parts() {
+        constexpr DWORD kSlowMs = 150;
+        if (last_ - from_ >= kSlowMs) Wh_Log(L"slow: %u ms%s", last_ - from_, text_.c_str());
+    }
+
+private:
+    DWORD from_ = static_cast<DWORD>(GetMessageTime()), last_ = from_;
+    std::wstring text_;
+};
+
 // ---- drawing ---------------------------------------------------------------------------
+
+// A rectangle moved out by `by` on every side (in, when negative).
+D2D1_RECT_F Grown(const D2D1_RECT_F& r, float by) {
+    return {r.left - by, r.top - by, r.right + by, r.bottom + by};
+}
 
 // A rounded rectangle whose corners are superellipse arcs (exponent 2.5 over 1.2 r), the
 // continuous-curvature corner Bloom draws (SmoothBorder), closely enough at these sizes.
@@ -789,10 +654,10 @@ com_ptr<ID2D1PathGeometry> Squircle(ID2D1Factory* factory, D2D1_RECT_F r, float 
 // as the panel) are made on Alt+Tab and let go when it closes. Nothing is kept between
 // openings and no timer runs while it is closed. The target draws on the CPU, so no
 // graphics device is made; the previews are DWM thumbnails, which DWM draws, so they cost
-// the process only a handle. 이슬's glass is DWM's to draw too: its window and compositor
+// the process only a handle. The glass is DWM's to draw too: its window and compositor
 // go with the opening, and only the dispatcher queue they need stays for the thread.
 class Switcher {
-   public:
+public:
     void Start(bool back, bool win);
     void Step(int delta);
     void Commit(int index);
@@ -803,71 +668,97 @@ class Switcher {
     bool IsOpen() const { return hwnd_ != nullptr; }
     int Cols() const { return cols_; }
 
-   private:
+private:
+    friend struct SwitcherHost;  // tools/switcher-host.cpp: draws the panel into pictures, with no window
+
     static LRESULT CALLBACK Proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
     LRESULT Handle(UINT msg, WPARAM wp, LPARAM lp);
 
-    bool Open();
+    RECT Plan();
+    bool Open(Parts& parts);
+    bool TakeWaiting();
+    int Stepped(int delta) const;
     bool Make();
+    bool MakeTarget();
     void Free();
+    void FreeTarget();
     com_ptr<ID2D1Bitmap> IconFor(HWND w, float dips);
     void LoadIcons();
     com_ptr<ID2D1Bitmap> FromIcon(HICON icon);
     com_ptr<ID2D1Bitmap> FromBitmap(HBITMAP bitmap);
+    void Dress(const BloomLook& from, bool dark);
     RECT Layout(HMONITOR monitor);
+    void Count(float workW, float workH);
+    RECT Arrange(const RECT& work, float dpi);
+    D2D1_SIZE_F CellSize() const;
     void PlaceCells();
     void Relayout();
     void ShowThumbnails();
+    void FitThumbnails();
+    void SendThumbnails();
     void DropThumbnails();
     void ApplyBackdrop();
     void Paint();
-    void Draw();
-    void DrawPanel(ID2D1SolidColorBrush* brush);
-    void DrawDewPanel(ID2D1SolidColorBrush* brush);
-    void DrawDewChosen(const D2D1_RECT_F& cell, ID2D1SolidColorBrush* brush);
-    void DrawShadow(const D2D1_RECT_F& r, float radius, const Shadow& shadow);
-    void Replace(const D2D1_RECT_F& r, float radius, uint32_t argb, ID2D1SolidColorBrush* brush);
-    com_ptr<ID2D1LinearGradientBrush> Fade(const D2D1_GRADIENT_STOP* stops, UINT32 count,
-                                           float height);
+    bool DrawInto(HDC dc, const RECT& rc, auto&& draw);
+    HRESULT Draw();
+    void DrawPanel();
+    void DrawSurface(const D2D1_RECT_F& r, float radius, const bloom::Surface& surface);
+    void DrawShadow(const D2D1_RECT_F& r, float radius, const bloom::Cast& cast);
+    void DrawName(const Entry& e, ID2D1Bitmap* icon, const D2D1_RECT_F& row, bool centered, uint32_t ink);
+    void Replace(const D2D1_RECT_F& r, float radius, ID2D1Brush* brush);
+    com_ptr<ID2D1Brush> Fade(const std::vector<bloom::Rim>& colors, float height);
     void ShowShadow();
+    int ShadowRoom() const;
+    HRESULT DrawPanelShadow(float room);
     void ShowGlass();
     void Stack();
-    void DrawIcon(ID2D1Bitmap* bitmap, D2D1_RECT_F dest);
+    void DrawIcon(ID2D1Bitmap* bitmap, D2D1_RECT_F dest, float opacity = 1);
     ID2D1PathGeometry* ShapeFor(float width, float height, float radius);
     void FillShape(const D2D1_RECT_F& r, float radius, ID2D1Brush* brush);
     void StrokeShape(const D2D1_RECT_F& r, float radius, ID2D1Brush* brush, float width);
-    void DrawPreview(size_t cell, ID2D1SolidColorBrush* brush);
-    D2D1_RECT_F PreviewBox(const D2D1_RECT_F& cell) const;
+    void DrawPreview(size_t cell);
     int HitTest(POINT pt) const;
+    // What a mouse button is on: a window's cell, and there its close button or the rest.
+    struct Press {
+        HWND window = nullptr;  // none: no cell
+        bool onButton = false, right = false;
+        bool operator==(const Press&) const = default;
+    };
+    Press PressAt(POINT pt, bool right) const;
+    Press Released(POINT pt, bool right);
     void Hover(POINT pt, bool again = false);
     void HoverAtCursor();
-    D2D1_ELLIPSE ButtonAt(const D2D1_RECT_F& cell) const;
+    D2D1_RECT_F ButtonAt(size_t cell) const;
     bool OnButton(int index, POINT pt) const;
     void ShowButton();
-    void DrawButton(D2D1_POINT_2F center, float radius, bool hot);
+    void DrawButton(const D2D1_RECT_F& at, bool hot);
     void CloseWindowAt(int index);
     void DropClosed();
 
     bool Previews() const { return options_.style == Style::previews; }
-    float TitleRow() const { return line_ + 8; }  // previews: the title's row
-    const Metrics& Spacing() const { return dew_ ? kDewMetrics : kMetrics; }
-    const Dew& DewGlass() const { return look_.dark ? kDewDarkGlass : kDewLightGlass; }
-    // 이슬's panel is see-through only over its glass: with nothing to blur what is behind,
-    // it is solid.
-    uint32_t PanelFill() const {
-        uint32_t alpha = dew_ ? (frosted_ ? DewGlass().tint : 0xFF) : glass_ ? kGlassAlpha : 0xFF;
-        return (look_.solid & 0x00FFFFFF) | alpha << 24;
+    // A name's type, the icon beside it (previews only) and the height of its row.
+    float NameType() const {
+        return options_.titles == Titles::selected ? look_->type.row.size : kNameType[options_.size];
     }
+    float NameIcon() const { return Previews() ? kNameIcon[options_.size] : 0; }
+    float NameHeight() const { return std::max(NameIcon(), std::ceil(NameType() * kNameLine)); }
+    uint32_t NameInk(bool chosen) const { return chosen ? look_->text : look_->dim; }
+    // The pictures stand at the same inset as the words on Bloom's other panels.
+    float CellsEdge() const { return look_->size.padX - kCellPad; }
+    float PictureOpacity(int index) const { return index == hover_ || index == selected_ ? 1 : kOtherPictures; }
 
     HWND hwnd_ = nullptr;
     HMONITOR monitor_ = nullptr;
     Options options_;
-    Look look_ = kDark;
+    // The opening's look (Dress), and the same with its glass as Bloom's 유리 투명도 has it.
+    const bloom::Look* look_ = &bloom::LookFor(bloom::Style::kDefault, true);
+    bloom::Look seeThrough_ = *look_;
+    const bloom::Surface* sheetRegion_ = nullptr;
+    uint32_t accent_ = 0, ring_ = 0;  // the input colour, and its visible ink on this look
     bool glass_ = false;
-    bool dew_ = false;  // this opening is in Bloom's 이슬 style
-    int see_ = 30;      // Bloom's 유리 투명도, for 이슬's glass
     std::vector<Entry> entries_;
     int selected_ = 0, hover_ = -1;
+    Press press_;  // where a mouse button went down, until it comes up or the cells move
     bool switching_ = false;
     HWND before_ = nullptr;
 
@@ -881,9 +772,9 @@ class Switcher {
     HBITMAP buttonDib_ = nullptr;
     HGDIOBJ buttonOld_ = nullptr;  // the DC's own bitmap, put back before the DC goes
     int buttonSize_ = 0;
-    // 이슬: under the panel's window its glass (ShowGlass), and under that the window that
-    // holds its shadow (ShowShadow). frosted_: the glass is on the screen, so the panel is
-    // drawn see-through over it.
+    // Under the panel's window its glass (ShowGlass), and under that the window that holds its
+    // shadow (ShowShadow). frosted_: the glass is on the screen, so the panel is drawn
+    // see-through over it.
     glass::Glass frost_;
     bool frosted_ = false;
     HWND shadow_ = nullptr;
@@ -894,17 +785,27 @@ class Switcher {
     ULONGLONG closingSince_ = 0;
 
     // Layout in DIPs.
-    float dpi_ = 96, cellW_ = 0, cellH_ = 0, footer_ = 0, width_ = 0, height_ = 0, gap_ = 0;
-    float padX_ = kPanelPad, padY_ = kPanelPad;  // the panel's padding round the cells
-    float cellRadius_ = kRadius;                 // a cell's corner
-    float typeSize_ = kFontSizes[1], line_ = 16;  // the titles' type and line
+    float dpi_ = 96, width_ = 0, height_ = 0;
+    float cellRadius_ = 0;                // a cell's corner
+    float preview_ = 0;                   // the height of the box a preview fits in
+    float rowHeight_ = 0, rowPitch_ = 0;  // a row's height, and from one row to the next
+    float regionEnd_ = 0;                 // the bottom of the region that holds the rows, in a look that has regions
+    float under_ = 0;                     // where the chosen window's name under the rows begins; 0: none there
     int cols_ = 1, perPage_ = 1;
-    std::vector<D2D1_RECT_F> cells_;  // the current page's cells
-    int first_ = 0;                   // the entry in the first cell
+    struct Cell {
+        D2D1_RECT_F at;       // what the mouse takes and the chosen window's surface fills
+        D2D1_RECT_F picture;  // the icon, or the box the preview fits in
+    };
+    std::vector<Cell> cells_;  // the current page's
+    int first_ = 0;            // the entry in the first cell
     // Previews: one per cell, null where the window gives no thumbnail.
     struct Thumbnail {
         HTHUMBNAIL id = nullptr;
-        RECT dest{};  // in pixels of the switcher's client area
+        SIZE source{};
+        RECT dest{};       // in pixels of the switcher's client area,
+        BYTE opacity = 0;  // and how strongly it shows (FitThumbnails);
+        RECT sentDest{};   // both as DWM was last told (SendThumbnails)
+        BYTE sentOpacity = 0;
     };
     std::vector<Thumbnail> thumbnails_;
 
@@ -913,19 +814,32 @@ class Switcher {
     com_ptr<ID2D1DeviceContext> context_;  // the same target, for its better scaling
     com_ptr<ID2D1StrokeStyle> round_;      // the cross's round ends
     com_ptr<IDWriteFactory> dwrite_;
-    com_ptr<IDWriteTextFormat> font_;
+    com_ptr<IDWriteTextFormat> font_;  // a name's
     com_ptr<IDWriteInlineObject> ellipsis_;
     com_ptr<IWICImagingFactory> wic_;
     // One opening's icons by source, so windows of one program share theirs.
     std::unordered_map<std::wstring, com_ptr<ID2D1Bitmap>> icons_;
-    // One opening's windows by what their icons are looked up by (IconFor).
+    // One opening's windows by what their icons are looked up by (IconFor), and what is left of the
+    // time it waits for them to give theirs.
     std::unordered_map<HWND, IconSource> sources_;
+    std::chrono::steady_clock::duration iconWait_{};
     // One opening's corner shapes by size, each made at the origin (ShapeFor).
     struct Shape {
         float width, height, radius;
         com_ptr<ID2D1PathGeometry> path;
     };
     std::vector<Shape> shapes_;
+    // One opening's soft edges by shadow and corner (DrawShadow): a strip along a side and a quarter round a corner.
+    struct Soft {
+        bloom::Cast cast;
+        float corner;
+        com_ptr<ID2D1LinearGradientBrush> strip;
+        com_ptr<ID2D1RadialGradientBrush> quarter;
+    };
+    std::vector<Soft> softs_;
+    // A frame's brushes: any one color, and the panel's own fill, to put it back where something was drawn on it.
+    com_ptr<ID2D1SolidColorBrush> ink_;
+    com_ptr<ID2D1Brush> ground_;
 };
 
 // Messages from the hook thread to the switcher's thread, through its message window.
@@ -936,7 +850,8 @@ enum : UINT {
     kCancel,
     kClose,  // the selected window
     kStopUi,
-    kFrosted,  // to the panel's window: 이슬's glass is on the screen (Glass::Show)
+    kFrosted,  // to the panel's window: its glass is on the screen (Glass::Show)
+    kGiveUp,   // to the panel's window: it no longer fits the screen or cannot be drawn
 };
 enum : UINT_PTR { kAltTimer = 1, kCloseTimer };
 // How often a window asked to close is looked for, and how long before one that stays (a
@@ -955,8 +870,14 @@ LRESULT CALLBACK Switcher::Proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                               reinterpret_cast<CREATESTRUCTW*>(lp)->lpCreateParams));
     }
     auto* self = reinterpret_cast<Switcher*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
-    return self && self->hwnd_ == hwnd ? self->Handle(msg, wp, lp)
-                                       : DefWindowProcW(hwnd, msg, wp, lp);
+    if (!self || self->hwnd_ != hwnd) return DefWindowProcW(hwnd, msg, wp, lp);
+    try {
+        return self->Handle(msg, wp, lp);
+    } catch (...) {
+        self->Close();
+        Wh_Log(L"switcher window message %u failed", msg);
+        return 0;
+    }
 }
 
 LRESULT Switcher::Handle(UINT msg, WPARAM wp, LPARAM lp) {
@@ -987,31 +908,48 @@ LRESULT Switcher::Handle(UINT msg, WPARAM wp, LPARAM lp) {
             Hover({GET_X_LPARAM(lp), GET_Y_LPARAM(lp)});
             return 0;
         case WM_MOUSELEAVE:
+            press_ = {};  // the button may come up where no message tells of it
             Hover({-1, -1});
             return 0;
-        case WM_LBUTTONUP: {
+        case WM_LBUTTONDOWN:
+        case WM_RBUTTONDOWN:
+            press_ = PressAt({GET_X_LPARAM(lp), GET_Y_LPARAM(lp)}, msg == WM_RBUTTONDOWN);
+            return 0;
+        case WM_LBUTTONUP:
+        case WM_RBUTTONUP: {  // the right button closes the window clicked, with no menu
             POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
-            if (int hit = HitTest(pt); hit >= 0) {
-                if (OnButton(hit, pt)) {
-                    CloseWindowAt(hit);
-                } else {
-                    Commit(hit);
-                }
+            Press click = Released(pt, msg == WM_RBUTTONUP);
+            if (!click.window) return 0;
+            if (click.right || click.onButton) {
+                CloseWindowAt(HitTest(pt));
+            } else {
+                Commit(HitTest(pt));
             }
             return 0;
         }
-        case WM_RBUTTONUP:  // closes the window clicked, with no menu
-            if (int hit = HitTest({GET_X_LPARAM(lp), GET_Y_LPARAM(lp)}); hit >= 0) {
-                CloseWindowAt(hit);
-            }
-            return 0;
         case WM_SYSCOMMAND:
             if ((wp & 0xFFF0) == SC_KEYMENU) return 0;  // Alt going up
             break;
-        case WM_DPICHANGED:
-            return 0;  // each opening lays itself out for its monitor
+        // The panel, its pictures, glass and shadow are all laid out for the screen as it was at the opening, so with
+        // another scale, resolution or set of monitors the switcher closes, and the next opening fits. Not from in
+        // here: Windows may send these while the panel is still being opened or drawn.
+        case WM_DPICHANGED: {
+            float x = 0, y = 0;  // Windows may also tell a new window of the scale it was laid out for
+            if (target_) target_->GetDpi(&x, &y);
+            if (LOWORD(wp) != std::lround(x)) PostMessageW(hwnd_, kGiveUp, 0, 0);
+            return 0;
+        }
+        case WM_DISPLAYCHANGE:
+            PostMessageW(hwnd_, kGiveUp, 0, 0);
+            return 0;
+        case kGiveUp:
+            // As Escape closes it, but not back to a window that was minimized meanwhile: its monitor is gone, or it is
+            // a game that gave the screen's resolution back and would take it again.
+            if (IsIconic(before_)) before_ = nullptr;
+            Cancel();
+            return 0;
         case WM_WINDOWPOSCHANGED:
-            // 이슬: what lies under the panel stays there when the panel comes to the front.
+            // What lies under the panel stays there when the panel comes to the front.
             if (!(reinterpret_cast<const WINDOWPOS*>(lp)->flags & SWP_NOZORDER)) Stack();
             break;
     }
@@ -1019,26 +957,19 @@ LRESULT Switcher::Handle(UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 bool Switcher::Make() {
-    if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, d2d_.put()))) return false;
-    auto props = D2D1::RenderTargetProperties(
-        D2D1_RENDER_TARGET_TYPE_SOFTWARE,
-        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), dpi_, dpi_);
-    if (FAILED(d2d_->CreateDCRenderTarget(&props, target_.put()))) return false;
-    context_ = target_.try_as<ID2D1DeviceContext>();
+    if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, d2d_.put())) || !MakeTarget()) return false;
     d2d_->CreateStrokeStyle(
         D2D1::StrokeStyleProperties(D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND), nullptr, 0,
         round_.put());
     if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
-                                   reinterpret_cast<IUnknown**>(dwrite_.put()))) ||
-        FAILED(dwrite_->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
-                                         DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
-                                         typeSize_, L"", font_.put())) ||
+                                   reinterpret_cast<IUnknown**>(dwrite_.put())))) {
+        return false;
+    }
+    if (FAILED(dwrite_->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+                                         DWRITE_FONT_STRETCH_NORMAL, NameType(), L"", font_.put())) ||
         FAILED(dwrite_->CreateEllipsisTrimmingSign(font_.get(), ellipsis_.put()))) {
         return false;
     }
-    // Icons have their titles centered under them, previews after a small icon.
-    font_->SetTextAlignment(Previews() ? DWRITE_TEXT_ALIGNMENT_LEADING
-                                       : DWRITE_TEXT_ALIGNMENT_CENTER);
     font_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     font_->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
     DWRITE_TRIMMING trimming{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
@@ -1047,15 +978,34 @@ bool Switcher::Make() {
                                       IID_PPV_ARGS(wic_.put())));
 }
 
-void Switcher::Free() {
-    DropThumbnails();
+// The target, in place of the one before if there was one.
+bool Switcher::MakeTarget() {
+    FreeTarget();
+    auto props = D2D1::RenderTargetProperties(
+        D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+        dpi_, dpi_);
+    if (FAILED(d2d_->CreateDCRenderTarget(&props, target_.put()))) return false;
+    context_ = target_.try_as<ID2D1DeviceContext>();
+    return true;
+}
+
+// The target and all that was made on it, which draws on no other.
+void Switcher::FreeTarget() {
     for (auto& e : entries_) e.icon = e.big = nullptr;
     icons_.clear();
+    std::vector<Soft>().swap(softs_);
+    ink_ = nullptr;
+    ground_ = nullptr;
+    context_ = nullptr;
+    target_ = nullptr;
+}
+
+void Switcher::Free() {
+    DropThumbnails();
+    FreeTarget();
     sources_.clear();
     std::vector<Shape>().swap(shapes_);
     round_ = nullptr;
-    context_ = nullptr;
-    target_ = nullptr;
     d2d_ = nullptr;
     ellipsis_ = nullptr;
     font_ = nullptr;
@@ -1191,7 +1141,7 @@ com_ptr<ID2D1Bitmap> Switcher::IconFor(HWND w, float dips) {
         if (bitmap) return bitmap;
     }
     // The window's own icon when it is big enough, else its program's at the right size.
-    HICON own = WindowIcon(w);
+    HICON own = WindowIcon(w, iconWait_);
     if (!source.program) {
         DWORD pid = 0;
         GetWindowThreadProcessId(w, &pid);
@@ -1207,58 +1157,95 @@ com_ptr<ID2D1Bitmap> Switcher::IconFor(HWND w, float dips) {
     return shared(L"default", [&] { return FromIcon(LoadIconW(nullptr, IDI_APPLICATION)); });
 }
 
+// Takes the look of one opening.
+void Switcher::Dress(const BloomLook& from, bool dark) {
+    const auto& look = bloom::LookFor(from.style, dark);
+    uint32_t accent = dark ? from.accent.dark : from.accent.light;
+    if (&look != look_ || accent_ != accent) {
+        accent_ = accent;
+        ring_ = bloom::TonesFor(look, accent).accent;
+    }
+    look_ = &look;
+    seeThrough_ = bloom::GlassAt(look, from.see, from.cards);
+    sheetRegion_ = look.framed ? nullptr : &seeThrough_.region;
+}
+
+D2D1_SIZE_F Switcher::CellSize() const {
+    const bool named = options_.titles == Titles::all;
+    if (!Previews()) {
+        float side = kIconSizes[options_.size] + 2 * kIconPad;
+        if (!named) return {side, side};
+        return {std::max(side, std::round(kIconNameWidth * NameType())), side + kIconNameGap + NameHeight()};
+    }
+    return {std::round(preview_ * kPreviewShape) + 2 * kCellPad,
+            kCellPad + preview_ + (named ? kNameGap + NameHeight() + kNameEnd : kCellPad)};
+}
+
 // Sizes the panel for the entries on the monitor and centers it in the work area.
 RECT Switcher::Layout(HMONITOR monitor) {
     UINT dx = 96, dy = 96;
     GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &dx, &dy);
-    dpi_ = static_cast<float>(dx);
     MONITORINFO info{sizeof(info)};
     GetMonitorInfoW(monitor, &info);
-    const RECT& work = info.rcWork;
+    return Arrange(info.rcWork, static_cast<float>(dx));
+}
+
+// How many windows a row and a page hold, and how large their pictures are, on a work area in DIPs. A single preview
+// too large for the monitor (a small one at a high scale): all are as small as lets it into the panel's room.
+void Switcher::Count(float workW, float workH) {
+    const float maxW = workW * kRoomWide - 2 * kCountEdge;
+    const float bottom = options_.titles == Titles::selected ? NameHeight() + kCountUnder : kCountEdge;
+    const float maxH = workH * kRoomHigh - kCountEdge - bottom;
+    const float more = Previews() && options_.titles == Titles::all ? kCountName : 0;
+    preview_ = kPreviewHeights[options_.size];
+    D2D1_SIZE_F cell = CellSize();
+    if (Previews() && (2 * kCountEdge + cell.width > workW || kCountEdge + cell.height + more + bottom > workH)) {
+        const float box = std::min(maxH - more - (cell.height - preview_), (maxW - 2 * kCellPad) / kPreviewShape);
+        preview_ = std::max(std::floor(box), kFallbackIcon);
+        cell = CellSize();
+    }
+    cell.height += more;
+    const int n = static_cast<int>(entries_.size());
+    cols_ = std::clamp(static_cast<int>((maxW + kCellGap) / (cell.width + kCellGap)), 1, n);
+    const int rows = std::max(1, static_cast<int>((maxH - cell.height) / (cell.height + kCellGap)) + 1);
+    perPage_ = cols_ * std::min((n + cols_ - 1) / cols_, rows);
+}
+
+// The same for a work area in pixels.
+RECT Switcher::Arrange(const RECT& work, float dpi) {
+    dpi_ = dpi;
     float scale = dpi_ / 96;
     float workW = (work.right - work.left) / scale, workH = (work.bottom - work.top) / scale;
-    typeSize_ = kFontSizes[options_.size];
-    line_ = std::ceil(typeSize_ * 4 / 3);
-    const Metrics& spacing = Spacing();
-
-    if (Previews()) {
-        // A box per window with its title plate above, every title in the same row
-        // whether shown or not, so that the boxes line up.
-        float box = static_cast<float>(kPreviewHeights[options_.size]);
-        cellW_ = std::round(box * 1.6f) + 2 * kPreviewPad;
-        cellH_ = box + 2 * kPreviewPad;
-        if (options_.titles != Titles::none) cellH_ += TitleRow() + kPreviewPad;
-        footer_ = 0;
-        gap_ = kPreviewGap;
-        padX_ = padY_ = spacing.previewsPad;
-        cellRadius_ = dew_ ? kDewCard : kRadius;
-    } else {
-        float icon = static_cast<float>(kIconSizes[options_.size]);
-        cellW_ = icon + 2 * spacing.itemPad;
-        cellH_ = icon + 2 * spacing.itemPad;
-        if (options_.titles == Titles::all) {
-            cellW_ = std::max(cellW_, std::round(kAllTitlesWidth * typeSize_));
-            cellH_ += kTitleGap + line_;
-        }
-        footer_ = options_.titles == Titles::selected
-                      ? spacing.nameGap + line_ + spacing.nameDrop
-                      : 0;
-        gap_ = spacing.gap;
-        padX_ = spacing.padX;
-        padY_ = spacing.padY;
-        cellRadius_ = dew_ ? spacing.itemPad + std::round(icon * kDewIconCorner) : kRadius;
+    Count(workW, workH);
+    const int rows = perPage_ / cols_;
+    const float edge = CellsEdge();
+    cellRadius_ = look_->corner.row;
+    // Below the rows: what is left of their region where they lie on one, then the chosen window's name on the bare
+    // panel.
+    const bool named = options_.titles == Titles::selected;
+    const float inside = sheetRegion_ ? edge - look_->size.regionGap : 0;
+    const float over = sheetRegion_ ? inside + kUnderGap : kUnderCells;
+    const float bottom = named ? over + NameHeight() + kUnderEnd : edge;
+    // On a small monitor the look's own margins may not fit round the page as it was counted: the pictures of a single
+    // row give way, then the last column.
+    if (const D2D1_SIZE_F one = CellSize(); Previews()) {
+        float box = std::min(workH - edge - bottom - (one.height - preview_),
+                             (workW - 2 * edge - 2 * kCellPad) / kPreviewShape);
+        preview_ = std::min(preview_, std::max(std::floor(box), kFallbackIcon));
     }
+    const D2D1_SIZE_F cell = CellSize();
+    if (2 * edge + cols_ * cell.width + (cols_ - 1) * kCellGap > workW && cols_ > 1) {
+        cols_ = std::max(static_cast<int>((workW - 2 * edge + kCellGap) / (cell.width + kCellGap)), 1);
+        perPage_ = cols_ * rows;
+    }
+    rowHeight_ = cell.height;
+    rowPitch_ = rowHeight_ + kCellGap;
 
-    int n = static_cast<int>(entries_.size());
-    float maxW = workW * 0.9f - 2 * padX_, maxH = workH * 0.8f - 2 * padY_ - footer_;
-    cols_ = std::clamp(static_cast<int>((maxW + gap_) / (cellW_ + gap_)), 1, n);
-    int rows = (n + cols_ - 1) / cols_;
-    int maxRows = std::max(1, static_cast<int>((maxH + gap_) / (cellH_ + gap_)));
-    rows = std::min(rows, maxRows);
-    perPage_ = cols_ * rows;
-
-    width_ = 2 * padX_ + cols_ * cellW_ + (cols_ - 1) * gap_;
-    height_ = 2 * padY_ + rows * cellH_ + (rows - 1) * gap_ + footer_;
+    width_ = 2 * edge + cols_ * cell.width + (cols_ - 1) * kCellGap;
+    if (named) width_ = std::max(width_, std::min(kUnderRoom, workW * kRoomWide));
+    height_ = edge + rowHeight_ + (rows - 1) * rowPitch_ + bottom;
+    regionEnd_ = height_ - bottom + inside;
+    under_ = named ? height_ - kUnderEnd - NameHeight() : 0;
     int w = static_cast<int>(std::lround(width_ * scale));
     int h = static_cast<int>(std::lround(height_ * scale));
     int x = work.left + (work.right - work.left - w) / 2;
@@ -1266,27 +1253,35 @@ RECT Switcher::Layout(HMONITOR monitor) {
     return {x, y, x + w, y + h};
 }
 
-// Puts the selected entry's page in the cells.
+// Puts the selected entry's page in the cells, each row in the middle of the panel, on whole
+// pixels.
 void Switcher::PlaceCells() {
+    const float scale = dpi_ / 96;
+    auto whole = [&](float v) { return std::round(v * scale) / scale; };
+    const D2D1_SIZE_F size = CellSize();
     int count = static_cast<int>(entries_.size());
     first_ = selected_ / perPage_ * perPage_;
     int shown = std::min(perPage_, count - first_);
+    press_ = {};
     cells_.clear();
+    float x = 0;
     for (int i = 0; i < shown; i++) {
         int row = i / cols_, col = i % cols_;
-        // A short last row sits in the middle.
-        int inRow = std::min(cols_, shown - row * cols_);
-        float x = padX_ + (cols_ - inRow) * (cellW_ + gap_) / 2 + col * (cellW_ + gap_);
-        float y = padY_ + row * (cellH_ + gap_);
-        cells_.push_back(D2D1::RectF(x, y, x + cellW_, y + cellH_));
+        if (!col) {
+            int inRow = std::min(cols_, shown - i);
+            x = whole((width_ - inRow * size.width - (inRow - 1) * kCellGap) / 2);
+        }
+        float y = whole(CellsEdge() + row * rowPitch_);
+        Cell cell{D2D1::RectF(x, y, x + size.width, y + size.height), {}};
+        if (Previews()) {
+            cell.picture = {x + kCellPad, y + kCellPad, x + size.width - kCellPad, y + kCellPad + preview_};
+        } else {
+            float icon = kIconSizes[options_.size], left = whole(x + (size.width - icon) / 2);
+            cell.picture = {left, y + kIconPad, left + icon, y + kIconPad + icon};
+        }
+        cells_.push_back(cell);
+        x += size.width + kCellGap;
     }
-}
-
-// The box a cell's thumbnail fits in, under its title.
-D2D1_RECT_F Switcher::PreviewBox(const D2D1_RECT_F& cell) const {
-    float top = cell.top + kPreviewPad;
-    if (options_.titles != Titles::none) top += TitleRow() + kPreviewPad;
-    return {cell.left + kPreviewPad, top, cell.right - kPreviewPad, cell.bottom - kPreviewPad};
 }
 
 // The panel again for the windows left after some closed, on the same monitor.
@@ -1295,53 +1290,79 @@ void Switcher::Relayout() {
     PlaceCells();
     SetWindowPos(hwnd_, nullptr, r.left, r.top, r.right - r.left, r.bottom - r.top,
                  SWP_NOZORDER | SWP_NOACTIVATE);
-    if (dew_) {
-        ShowGlass();
-        ShowShadow();
-    }
+    ShowGlass();
+    ShowShadow();
     ShowThumbnails();
     HoverAtCursor();
     InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
-// Previews: asks DWM to draw each cell's window, fitted in its box and never enlarged.
-// DWM draws them over the switcher's own pixels.
+// Previews: asks DWM to draw each cell's window. DWM draws them over the switcher's own
+// pixels.
 void Switcher::ShowThumbnails() {
     DropThumbnails();
     if (!Previews() || !hwnd_) return;
-    float scale = dpi_ / 96;
     thumbnails_.resize(cells_.size());
     for (size_t i = 0; i < cells_.size(); i++) {
         Thumbnail& t = thumbnails_[i];
-        SIZE source{};
         if (FAILED(DwmRegisterThumbnail(hwnd_, entries_[first_ + i].hwnd, &t.id))) {
             t.id = nullptr;
             continue;
         }
         // A minimized window may give only its caption's sliver; it gets its icon instead.
-        if (FAILED(DwmQueryThumbnailSourceSize(t.id, &source)) || source.cx < 48 ||
-            source.cy < 48) {
+        if (FAILED(DwmQueryThumbnailSourceSize(t.id, &t.source)) || t.source.cx < 48 || t.source.cy < 48) {
             DwmUnregisterThumbnail(t.id);
             t.id = nullptr;
-            continue;
         }
-        D2D1_RECT_F box = PreviewBox(cells_[i]);
+    }
+    FitThumbnails();
+    SendThumbnails();
+}
+
+// Works out where each window's picture goes in its box, fitted and never enlarged, and how
+// strongly it shows.
+void Switcher::FitThumbnails() {
+    float scale = dpi_ / 96;
+    for (size_t i = 0; i < std::min(thumbnails_.size(), cells_.size()); i++) {
+        Thumbnail& t = thumbnails_[i];
+        if (!t.id) continue;
+        const D2D1_RECT_F& box = cells_[i].picture;
         float bw = (box.right - box.left) * scale, bh = (box.bottom - box.top) * scale;
-        float fit = std::min({bw / source.cx, bh / source.cy, 1.f});
-        int w = static_cast<int>(std::lround(source.cx * fit));
-        int h = static_cast<int>(std::lround(source.cy * fit));
+        float fit = std::min({bw / t.source.cx, bh / t.source.cy, 1.f});
+        int w = static_cast<int>(std::lround(t.source.cx * fit));
+        int h = static_cast<int>(std::lround(t.source.cy * fit));
         int x = static_cast<int>(std::lround(box.left * scale + (bw - w) / 2));
         int y = static_cast<int>(std::lround(box.top * scale + (bh - h) / 2));
         t.dest = {x, y, x + w, y + h};
+        t.opacity = static_cast<BYTE>(std::lround(255 * PictureOpacity(first_ + static_cast<int>(i))));
+    }
+}
+
+// Tells DWM which pictures moved or show otherwise than before. Right after a paint, so that
+// they change on the screen with the panel under them. One that DWM refuses is let go, and the
+// next paint puts the window's icon there.
+void Switcher::SendThumbnails() {
+    bool flushed = false, refused = false;
+    for (Thumbnail& t : thumbnails_) {
+        if (!t.id || (t.opacity == t.sentOpacity && EqualRect(&t.dest, &t.sentDest))) continue;
+        if (!std::exchange(flushed, true)) GdiFlush();
         DWM_THUMBNAIL_PROPERTIES p{};
         p.dwFlags = DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_OPACITY |
                     DWM_TNP_SOURCECLIENTAREAONLY;
         p.rcDestination = t.dest;
-        p.opacity = 255;
+        p.opacity = t.opacity;
         p.fVisible = TRUE;
         p.fSourceClientAreaOnly = FALSE;
-        DwmUpdateThumbnailProperties(t.id, &p);
+        if (SUCCEEDED(DwmUpdateThumbnailProperties(t.id, &p))) {
+            t.sentDest = t.dest;
+            t.sentOpacity = t.opacity;
+        } else {
+            DwmUnregisterThumbnail(t.id);
+            t.id = nullptr;
+            refused = true;
+        }
     }
+    if (refused) InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
 void Switcher::DropThumbnails() {
@@ -1366,7 +1387,7 @@ void Switcher::ApplyBackdrop() {
     DwmSetWindowAttribute(hwnd_, DWMWA_SYSTEMBACKDROP_TYPE, &backdrop, sizeof(backdrop));
     MARGINS all{-1, -1, -1, -1};
     DwmExtendFrameIntoClientArea(hwnd_, &all);
-    // Glass, where Windows' transparency effects are on too: the panel lets a little through.
+    // Glass, where Windows' transparency effects are on too.
     glass_ = options_.glass && PersonalizeValue(L"EnableTransparency", 1) != 0;
 }
 
@@ -1375,7 +1396,6 @@ void Switcher::ApplyBackdrop() {
 // click), which may close the panel or lay it out again; each entry is looked up afresh
 // after its call, and the loading stops once the panel is gone.
 void Switcher::LoadIcons() {
-    float size = static_cast<float>(kIconSizes[options_.size]);
     auto load = [&](size_t index, com_ptr<ID2D1Bitmap> Entry::*slot, float dips) {
         if (!hwnd_ || index >= entries_.size() || entries_[index].*slot) return;
         HWND w = entries_[index].hwnd;
@@ -1387,63 +1407,85 @@ void Switcher::LoadIcons() {
     for (size_t i = 0; hwnd_ && i < cells_.size(); i++) {
         size_t index = first_ + i;
         if (!Previews()) {
-            load(index, &Entry::icon, size);
+            load(index, &Entry::icon, kIconSizes[options_.size]);
             continue;
         }
-        // As DrawPreview draws them.
+        // As DrawPreview and Draw show them.
         if (i >= thumbnails_.size() || !thumbnails_[i].id) {
             load(index, &Entry::big, kFallbackIcon);
         }
         if (options_.titles == Titles::all ||
             (options_.titles == Titles::selected && static_cast<int>(index) == selected_)) {
-            load(index, &Entry::icon, line_);
+            load(index, &Entry::icon, NameIcon());
         }
     }
+}
+
+// Has `draw` draw on dc; it ends with the target's EndDraw and returns what that said. A target that Windows took back
+// is made anew for one more try, and the panel painted again for its icons, which went with it (LoadIcons). False when
+// that fails too.
+bool Switcher::DrawInto(HDC dc, const RECT& rc, auto&& draw) try {
+    for (bool again : {false, true}) {
+        if (again) {
+            if (!MakeTarget()) return false;
+            InvalidateRect(hwnd_, nullptr, FALSE);
+        }
+        if (SUCCEEDED(target_->BindDC(dc, &rc)) && draw() != D2DERR_RECREATE_TARGET) return true;
+    }
+    return false;
+} catch (...) {
+    return false;
 }
 
 // Draws through a buffered paint, which keeps the alpha the see-through window needs.
 void Switcher::Paint() {
     // Draw only reads the icons loaded here. A layout change while they load asks for its
     // own paint, but this one draws the new page too, so its icons are loaded until the
-    // page stays put; once the panel has closed there is nothing left to draw.
+    // page and the choice stay put; once the panel has closed there is nothing left to draw.
     HWND hwnd = hwnd_;
     for (;;) {
         const Entry* entries = entries_.data();
         size_t count = entries_.size(), cells = cells_.size();
-        int first = first_;
+        int first = first_, selected = selected_;
         LoadIcons();
         if (hwnd_ != hwnd || !target_) return;
-        if (entries_.data() == entries && entries_.size() == count &&
-            cells_.size() == cells && first_ == first) {
+        if (entries_.data() == entries && entries_.size() == count && cells_.size() == cells && first_ == first &&
+            selected_ == selected) {
             break;
         }
     }
+    FitThumbnails();
     PAINTSTRUCT ps;
     HDC hdc = BeginPaint(hwnd_, &ps);
     RECT rc;
     GetClientRect(hwnd_, &rc);
     BP_PAINTPARAMS params{sizeof(params), BPPF_ERASE, nullptr, nullptr};
     HDC buffer = nullptr;
+    bool drawn = true;
     if (HPAINTBUFFER paint = BeginBufferedPaint(hdc, &rc, BPBF_TOPDOWNDIB, &params, &buffer)) {
-        if (target_ && SUCCEEDED(target_->BindDC(buffer, &rc))) Draw();
-        EndBufferedPaint(paint, TRUE);
+        drawn = DrawInto(buffer, rc, [&] { return Draw(); });
+        EndBufferedPaint(paint, drawn);
     }
     EndPaint(hwnd_, &ps);
+    if (!drawn) {
+        Cancel();  // a panel that shows nothing takes no presses
+        return;
+    }
+    SendThumbnails();
 }
 
-void Switcher::DrawIcon(ID2D1Bitmap* bitmap, D2D1_RECT_F dest) {
+void Switcher::DrawIcon(ID2D1Bitmap* bitmap, D2D1_RECT_F dest, float opacity) {
     if (!bitmap) return;
     if (context_) {
-        context_->DrawBitmap(bitmap, &dest, 1.f, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
-                             nullptr, nullptr);
+        context_->DrawBitmap(bitmap, &dest, opacity, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, nullptr, nullptr);
     } else {
-        target_->DrawBitmap(bitmap, &dest, 1.f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, nullptr);
+        target_->DrawBitmap(bitmap, &dest, opacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, nullptr);
     }
 }
 
-// The corner shape (Squircle) of a size, made once in an opening: a frame draws the panel,
-// the chosen cell, its ring and each box without a thumbnail, and every frame after the
-// first draws the same few sizes again. Null when it cannot be made.
+// The corner shape (Squircle) of a size, made once in an opening: every frame draws the
+// panel, the chosen cell and each plate, and every frame after the first draws the same few
+// sizes again. Null when it cannot be made.
 ID2D1PathGeometry* Switcher::ShapeFor(float width, float height, float radius) {
     for (const Shape& s : shapes_) {
         if (s.width == width && s.height == height && s.radius == radius) return s.path.get();
@@ -1454,12 +1496,18 @@ ID2D1PathGeometry* Switcher::ShapeFor(float width, float height, float radius) {
     return path.get();  // held by shapes_ until the opening ends
 }
 
-// The shape is at the origin, so it is drawn through a move to where r is.
+// The shape is at the origin, so it is drawn through a move to where r is. No radius: a plain
+// rectangle.
 void Switcher::FillShape(const D2D1_RECT_F& r, float radius, ID2D1Brush* brush) {
-    ID2D1PathGeometry* shape = ShapeFor(r.right - r.left, r.bottom - r.top, radius);
-    if (!shape) return;
+    D2D1_RECT_F at{0, 0, r.right - r.left, r.bottom - r.top};
+    ID2D1PathGeometry* shape = radius > 0 ? ShapeFor(at.right, at.bottom, radius) : nullptr;
+    if (radius > 0 && !shape) return;
     target_->SetTransform(D2D1::Matrix3x2F::Translation(r.left, r.top));
-    target_->FillGeometry(shape, brush);
+    if (shape) {
+        target_->FillGeometry(shape, brush);
+    } else {
+        target_->FillRectangle(at, brush);
+    }
     target_->SetTransform(D2D1::Matrix3x2F::Identity());
 }
 
@@ -1471,111 +1519,147 @@ void Switcher::StrokeShape(const D2D1_RECT_F& r, float radius, ID2D1Brush* brush
     target_->SetTransform(D2D1::Matrix3x2F::Identity());
 }
 
-// A preview cell: DWM puts the thumbnail in the box; this draws the title above it, and
-// the app's icon on a plate where the window gives no thumbnail.
-void Switcher::DrawPreview(size_t i, ID2D1SolidColorBrush* brush) {
-    int index = first_ + static_cast<int>(i);
-    const D2D1_RECT_F& cell = cells_[i];
-    Entry& e = entries_[index];
-    D2D1_RECT_F box = PreviewBox(cell);
-    if (i >= thumbnails_.size() || !thumbnails_[i].id) {
-        brush->SetColor(Color(look_.plate));
-        FillShape(box, dew_ ? cellRadius_ - kPreviewPad : kRadius, brush);
+// A window's name on one line in `row`, after its icon where it has one: from the row's left
+// end, or with the two in its middle.
+void Switcher::DrawName(const Entry& e, ID2D1Bitmap* icon, const D2D1_RECT_F& row, bool centered, uint32_t ink) {
+    float size = icon ? NameIcon() : 0, before = icon ? size + kNameSpace : 0;
+    float room = std::max(row.right - row.left - before, 0.f), height = row.bottom - row.top;
+    com_ptr<IDWriteTextLayout> text;
+    if (FAILED(dwrite_->CreateTextLayout(e.title.c_str(), static_cast<UINT32>(e.title.size()), font_.get(), room,
+                                         height, text.put()))) {
+        return;
+    }
+    float left = row.left;
+    if (centered) {
+        DWRITE_TEXT_METRICS shown{};
+        text->GetMetrics(&shown);
+        left += std::max((room - shown.width) / 2, 0.f);
+    }
+    float top = row.top + (height - size) / 2;
+    DrawIcon(icon, {left, top, left + size, top + size});
+    ink_->SetColor(Color(ink));
+    target_->DrawTextLayout({left + before, row.top}, text.get(), ink_.get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+}
+
+// What a preview's cell has besides its surface: a line round the thumbnail that DWM puts there, or a
+// plate with the app's icon where the window gives none, and with every name shown the name.
+void Switcher::DrawPreview(size_t i) {
+    const int index = first_ + static_cast<int>(i);
+    const bool chosen = index == selected_;
+    const D2D1_RECT_F& box = cells_[i].picture;
+    const Entry& e = entries_[index];
+    if (i < thumbnails_.size() && thumbnails_[i].id) {
+        if (!look_->dark && !chosen) {
+            // Most windows are white, and so is the panel: a line round the picture, in whole pixels, shows its end.
+            const float scale = 96 / dpi_, line = std::round(dpi_ / 96) * scale;
+            const RECT& at = thumbnails_[i].dest;
+            const D2D1_RECT_F picture{at.left * scale, at.top * scale, at.right * scale, at.bottom * scale};
+            ink_->SetColor(Color(look_->line));
+            target_->DrawRectangle(Grown(picture, line / 2), ink_.get(), line);
+        }
+    } else {
+        ink_->SetColor(Color(look_->plane2));
+        FillShape(box, look_->corner.note, ink_.get());
         float x = (box.left + box.right - kFallbackIcon) / 2;
         float y = (box.top + box.bottom - kFallbackIcon) / 2;
-        DrawIcon(e.big.get(), {x, y, x + kFallbackIcon, y + kFallbackIcon});
+        DrawIcon(e.big.get(), {x, y, x + kFallbackIcon, y + kFallbackIcon}, PictureOpacity(index));
     }
-    bool title = options_.titles == Titles::all ||
-                 (options_.titles == Titles::selected && index == selected_);
-    if (!title) return;
-    float top = cell.top + kPreviewPad;
-    D2D1_RECT_F bar{box.left, top, box.right, top + TitleRow()};
-    float iconTop = (bar.top + bar.bottom - line_) / 2;
-    DrawIcon(e.icon.get(), {bar.left + 4, iconTop, bar.left + 4 + line_, iconTop + line_});
-    brush->SetColor(Color(look_.text));
-    // Under the mouse the row's right end holds the close button.
-    float right = bar.right - 4;
-    if (index == hover_) {
-        D2D1_ELLIPSE b = ButtonAt(cell);
-        right = b.point.x - b.radiusX - 6;
-    }
-    D2D1_RECT_F line{bar.left + 4 + line_ + 6, bar.top, right, bar.bottom};
-    target_->DrawText(e.title.c_str(), static_cast<UINT32>(e.title.size()), font_.get(), &line,
-                      brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    if (options_.titles != Titles::all) return;
+    float top = box.bottom + kNameGap;
+    DrawName(e, e.icon.get(), {box.left + kNameInset, top, box.right - kNameInset, top + NameHeight()}, false,
+             NameInk(chosen));
 }
 
-// The panel: G2 corners concentric with the cells' (their radius plus the padding),
-// Bloom's window color and its hairline.
-void Switcher::DrawPanel(ID2D1SolidColorBrush* brush) {
-    D2D1_RECT_F panel{0.5f, 0.5f, width_ - 0.5f, height_ - 0.5f};
-    brush->SetColor(Color(PanelFill()));
-    FillShape(panel, kRadius + kPanelPad, brush);
-    COLORREF c = look_.border;
-    brush->SetColor(Color(0xFF000000u | GetRValue(c) << 16 | GetGValue(c) << 8 | GetBValue(c)));
-    StrokeShape(panel, kRadius + kPanelPad, brush, 1.f);
-}
-
-// A rectangle moved out by `by` on every side (in, when negative).
-D2D1_RECT_F Grown(const D2D1_RECT_F& r, float by) {
-    return {r.left - by, r.top - by, r.right + by, r.bottom + by};
-}
-
-// A brush whose colors run down from y = 0 to `height` through `stops`. Null when it
-// cannot be made.
-com_ptr<ID2D1LinearGradientBrush> Switcher::Fade(const D2D1_GRADIENT_STOP* stops, UINT32 count,
-                                                 float height) {
-    com_ptr<ID2D1GradientStopCollection> colors;
-    com_ptr<ID2D1LinearGradientBrush> brush;
-    if (SUCCEEDED(target_->CreateGradientStopCollection(stops, count, colors.put()))) {
-        target_->CreateLinearGradientBrush(
-            D2D1::LinearGradientBrushProperties({0, 0}, {0, height}), colors.get(), brush.put());
+// A brush whose colors run down from y = 0 to `height`; a plain one where they are all the same, as that fills
+// faster. Null when it cannot be made.
+com_ptr<ID2D1Brush> Switcher::Fade(const std::vector<bloom::Rim>& colors, float height) {
+    com_ptr<ID2D1Brush> brush;
+    if (std::ranges::all_of(colors, [&](const bloom::Rim& c) { return c.colour == colors[0].colour; })) {
+        com_ptr<ID2D1SolidColorBrush> plain;
+        target_->CreateSolidColorBrush(Color(colors[0].colour), plain.put());
+        brush = plain;
+        return brush;
     }
+    std::vector<D2D1_GRADIENT_STOP> stops;
+    for (const bloom::Rim& c : colors) stops.push_back({c.at, Color(c.colour)});
+    com_ptr<ID2D1GradientStopCollection> made;
+    com_ptr<ID2D1LinearGradientBrush> fade;
+    if (SUCCEEDED(target_->CreateGradientStopCollection(stops.data(), static_cast<UINT32>(stops.size()), made.put()))) {
+        target_->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties({0, 0}, {0, height}), made.get(),
+                                           fade.put());
+    }
+    brush = fade;
     return brush;
 }
 
+// How much of a shadow is left `out` from the edge of the shape that casts it (negative:
+// inside), as a blur of the deviation `sigma` leaves it.
+float Left(float out, float sigma) {
+    return 0.5f * std::erfc(out / (sigma * 1.4142135f));
+}
+
 // A soft shadow of the rounded rectangle r, close to what a blur would leave. The shadow's
-// own shape is r moved down by the drop; that shape drawn in by as much, its core, is
-// under r wherever the shadow falls and is left out. Round the core go a strip along each
-// side and a quarter circle at each corner, each a gradient as dark as a blurred edge is
-// that far out. They also lie on the rim of r, which the caller clears (Replace).
-void Switcher::DrawShadow(const D2D1_RECT_F& r, float radius, const Shadow& shadow) {
+// own shape is r grown by the spread and moved down; that shape drawn in, its core, is under
+// r wherever the shadow falls and is left out. Round the core go a strip along each side and a
+// quarter circle at each corner, each a gradient as dark as a blurred edge is that far out. A
+// blur also rounds a corner off, so the shape's own is taken as round as fits a true blur best
+// (within 3 % of the shadow's strength). They also lie on the rim of r, which the caller
+// clears (Replace).
+void Switcher::DrawShadow(const D2D1_RECT_F& r, float radius, const bloom::Cast& cast) {
     constexpr int kSteps = 16;
-    float in = shadow.drop, reach = in + shadow.blur, sigma = shadow.blur / 2;
-    float corner = std::max(radius - in, 0.f), span = corner + reach;
-    D2D1_RECT_F core{r.left + in, r.top + shadow.drop + in, r.right - in,
-                     r.bottom + shadow.drop - in};
+    constexpr float kRounded = 1.8f;  // of the blur's deviation
+    if (!(cast.colour >> 24) || cast.blur <= 0) return;
+    float in = std::max(cast.down + cast.spread, 0.f), reach = in + cast.blur, sigma = cast.blur / 2;
+    D2D1_RECT_F shape = Grown({r.left, r.top + cast.down, r.right, r.bottom + cast.down}, cast.spread);
+    float half = std::min(shape.right - shape.left, shape.bottom - shape.top) / 2;
+    if (half <= in) return;
+    float corner =
+        std::max(std::min(std::hypot(std::max(radius + cast.spread, 0.f), kRounded * sigma), half) - in, 0.f);
+    float span = corner + reach;
+    D2D1_RECT_F core = Grown(shape, -in);
     // The core without its corners: the strips run along it.
     D2D1_RECT_F mid = Grown(core, -corner);
-    if (mid.right < mid.left || mid.bottom < mid.top) return;
-    // By the distance from the core, along a strip and from a corner's center; the first
-    // stop of the latter covers the core's own corner.
-    D2D1_GRADIENT_STOP along[kSteps + 1], round[kSteps + 2];
-    for (int i = 0; i <= kSteps; i++) {
-        float out = reach * i / kSteps;
-        D2D1_COLOR_F color = Color(shadow.color);
-        color.a *= i == kSteps ? 0 : 0.5f * std::erfc((out - in) / (sigma * 1.4142135f));
-        along[i] = {out / reach, color};
-        round[i + 1] = {(corner + out) / span, color};
+
+    // The two gradients are made once in an opening: every frame draws the same ones.
+    auto same = [&](const Soft& s) {
+        return s.corner == corner && s.cast.down == cast.down && s.cast.blur == cast.blur &&
+               s.cast.spread == cast.spread && s.cast.colour == cast.colour;
+    };
+    auto soft = std::find_if(softs_.begin(), softs_.end(), same);
+    if (soft == softs_.end()) {
+        // By the distance from the core, along a strip and from a corner's center; the first
+        // stop of the latter covers the core's own corner.
+        D2D1_GRADIENT_STOP along[kSteps + 1], round[kSteps + 2];
+        for (int i = 0; i <= kSteps; i++) {
+            float out = reach * i / kSteps;
+            D2D1_COLOR_F color = Color(cast.colour);
+            color.a *= i == kSteps ? 0 : Left(out - in, sigma);
+            along[i] = {out / reach, color};
+            round[i + 1] = {(corner + out) / span, color};
+        }
+        round[0] = {0, round[1].color};
+        com_ptr<ID2D1GradientStopCollection> alongStops, roundStops;
+        Soft made{cast, corner, nullptr, nullptr};
+        if (FAILED(target_->CreateGradientStopCollection(along, ARRAYSIZE(along), alongStops.put())) ||
+            FAILED(target_->CreateGradientStopCollection(round, ARRAYSIZE(round), roundStops.put())) ||
+            FAILED(target_->CreateLinearGradientBrush({}, alongStops.get(), made.strip.put())) ||
+            FAILED(target_->CreateRadialGradientBrush({{}, {}, span, span}, roundStops.get(), made.quarter.put()))) {
+            return;
+        }
+        softs_.push_back(std::move(made));
+        soft = softs_.end() - 1;
     }
-    round[0] = {0, round[1].color};
-    com_ptr<ID2D1GradientStopCollection> alongStops, roundStops;
-    com_ptr<ID2D1LinearGradientBrush> strip;
-    com_ptr<ID2D1RadialGradientBrush> quarter;
-    if (FAILED(target_->CreateGradientStopCollection(along, ARRAYSIZE(along),
-                                                     alongStops.put())) ||
-        FAILED(target_->CreateGradientStopCollection(round, ARRAYSIZE(round),
-                                                     roundStops.put())) ||
-        FAILED(target_->CreateLinearGradientBrush({}, alongStops.get(), strip.put())) ||
-        FAILED(target_->CreateRadialGradientBrush({{}, {}, span, span}, roundStops.get(),
-                                                  quarter.put()))) {
-        return;
-    }
+    ID2D1LinearGradientBrush* strip = soft->strip.get();
+    ID2D1RadialGradientBrush* quarter = soft->quarter.get();
     // Whole pixels, so that the pieces meet without a seam.
     target_->SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+    auto fill = [&](const D2D1_RECT_F& piece, ID2D1Brush* brush) {
+        if (piece.right > piece.left && piece.bottom > piece.top) target_->FillRectangle(piece, brush);
+    };
     auto side = [&](D2D1_POINT_2F from, D2D1_POINT_2F to, const D2D1_RECT_F& piece) {
         strip->SetStartPoint(from);
         strip->SetEndPoint(to);
-        target_->FillRectangle(piece, strip.get());
+        fill(piece, strip);
     };
     side({0, core.top}, {0, core.top - reach}, {mid.left, core.top - reach, mid.right, core.top});
     side({0, core.bottom}, {0, core.bottom + reach},
@@ -1589,143 +1673,115 @@ void Switcher::DrawShadow(const D2D1_RECT_F& r, float radius, const Shadow& shad
         D2D1_POINT_2F center{right ? mid.right : mid.left, bottom ? mid.bottom : mid.top};
         quarter->SetCenter(center);
         float x = right ? center.x : center.x - span, y = bottom ? center.y : center.y - span;
-        target_->FillRectangle({x, y, x + span, y + span}, quarter.get());
+        fill({x, y, x + span, y + span}, quarter);
     }
     target_->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 }
 
-// Puts a color where the shape is in place of what is drawn there, see-through or not.
-// Only with a device context, which a caller that needs this checks for.
-void Switcher::Replace(const D2D1_RECT_F& r, float radius, uint32_t argb,
-                       ID2D1SolidColorBrush* brush) {
+// Puts a brush's color where the shape is in place of what is drawn there, see-through or not.
+// Only with a device context, which a caller that needs this checks for. The panel's own fill
+// (ground_) lands where it was.
+void Switcher::Replace(const D2D1_RECT_F& r, float radius, ID2D1Brush* brush) {
+    if (!brush) return;
+    brush->SetTransform(D2D1::Matrix3x2F::Translation(-r.left, -r.top));
     context_->SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_COPY);
-    brush->SetColor(Color(argb));
     FillShape(r, radius, brush);
     context_->SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
+    brush->SetTransform(D2D1::Matrix3x2F::Identity());
 }
 
-// 이슬's panel: the frost with one corner radius, see-through over its glass (ShowGlass)
-// and solid without one, and inside its edge the rim, a line that is brightest at the top.
-// The dark line outside it and the shadows are on a window under this one (ShowShadow).
-void Switcher::DrawDewPanel(ID2D1SolidColorBrush* brush) {
+// The panel: its fill, see-through over its glass and solid without one, the line just inside its edge, and the region
+// its rows lie on, unless the look has them on the bare panel. Its shadows are on a window under this one (ShowShadow).
+void Switcher::DrawPanel() {
     D2D1_RECT_F panel{0, 0, width_, height_};
-    brush->SetColor(Color(PanelFill()));
-    FillShape(panel, kDewRadius, brush);
-    const Dew& glass = DewGlass();
-    const D2D1_GRADIENT_STOP stops[] = {
-        {0, Color(glass.rimTop)}, {kDewRimMid, Color(glass.rimMid)}, {1, Color(glass.rimBottom)}};
-    if (auto rim = Fade(stops, ARRAYSIZE(stops), height_)) {
-        StrokeShape(Grown(panel, -0.5f), kDewRadius - 0.5f, rim.get(), 1.f);
+    float radius = look_->corner.sheet, gap = look_->size.regionGap;
+    FillShape(panel, radius, ground_.get());
+    if (auto rim = Fade(bloom::RimStops(*look_, height_, radius), height_)) {
+        StrokeShape(Grown(panel, -0.5f), radius - 0.5f, rim.get(), 1.f);
+    }
+    if (sheetRegion_) DrawSurface({gap, gap, width_ - gap, regionEnd_}, look_->corner.outer, *sheetRegion_);
+}
+
+// Something that lies on the panel, as bloom_look.h describes a Surface. Its shadows fall round it
+// and not under it, so the bare panel is put back where it goes: what casts one lies on no region.
+void Switcher::DrawSurface(const D2D1_RECT_F& r, float radius, const bloom::Surface& surface) {
+    float height = r.bottom - r.top;
+    if (context_ && surface.outside[0].colour >> 24) {
+        for (const bloom::Cast& cast : surface.outside) DrawShadow(r, radius, cast);
+        Replace(r, radius, ground_.get());
+    }
+    if (auto fill = Fade(bloom::FillStops(surface.fill), height)) FillShape(r, radius, fill.get());
+    if (!surface.Lined()) return;
+    if (auto line = Fade(bloom::RimStops(surface.rim, height, radius), height)) {
+        StrokeShape(Grown(r, -0.5f), radius - 0.5f, line.get(), 1.f);
     }
 }
 
-// 이슬's chosen window: a light square raised off the glass. Its shadow falls on the panel
-// round it and not under it, so the panel is put back where the square goes; then the
-// square, its hairline, and the light along its top, which fades out down the corners.
-void Switcher::DrawDewChosen(const D2D1_RECT_F& cell, ID2D1SolidColorBrush* brush) {
-    const Dew& glass = DewGlass();
-    if (context_) {
-        DrawShadow(cell, cellRadius_, glass.cast);
-        Replace(cell, cellRadius_, PanelFill(), brush);
-    }
-    brush->SetColor(Color(look_.selected));
-    FillShape(cell, cellRadius_, brush);
-    if (glass.line) {
-        brush->SetColor(Color(glass.line));
-        StrokeShape(Grown(cell, 0.25f), cellRadius_ + 0.25f, brush, 0.5f);
-    }
-    const D2D1_GRADIENT_STOP stops[] = {{0, Color(glass.lift)},
-                                        {1, Color(glass.lift & 0x00FFFFFF)}};
-    if (auto lift = Fade(stops, ARRAYSIZE(stops), cellRadius_)) {
-        StrokeShape(Grown(cell, -0.5f), cellRadius_ - 0.5f, lift.get(), 1.f);
-    }
-}
-
-// Reads only icons already loaded (LoadIcons): nothing in here may let a message in.
-void Switcher::Draw() {
+// Reads only icons already loaded (LoadIcons): nothing in here may let a message in. Returns what the target's EndDraw
+// said.
+HRESULT Switcher::Draw() {
     target_->BeginDraw();
     target_->Clear(Color(0));
     target_->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
 
-    com_ptr<ID2D1SolidColorBrush> brush;
-    target_->CreateSolidColorBrush(Color(look_.text), brush.put());
-    if (dew_) {
-        DrawDewPanel(brush.get());
-    } else {
-        DrawPanel(brush.get());
-    }
-    const Metrics& spacing = Spacing();
-    float icon = static_cast<float>(kIconSizes[options_.size]);
-    for (size_t i = 0; i < cells_.size(); i++) {
-        int index = first_ + static_cast<int>(i);
-        const D2D1_RECT_F& cell = cells_[i];
-        Entry& e = entries_[index];
-        if (dew_ && index == selected_) {
-            DrawDewChosen(cell, brush.get());
-            // Among previews the square alone is too close to the panel to tell which
-            // window Alt going up picks: it keeps the accent's outline there, inside its
-            // own edge.
+    ink_ = nullptr;
+    target_->CreateSolidColorBrush(Color(look_->text), ink_.put());
+    // The panel is see-through only over its glass: with nothing to blur what is behind, it is solid.
+    ground_ = Fade(bloom::FillStops(frosted_ ? seeThrough_.panel : look_->solid), height_);
+    if (ink_ && ground_) {
+        DrawPanel();
+        const int count = static_cast<int>(cells_.size()), chosen = selected_ - first_, hover = hover_ - first_;
+        if (hover >= 0 && hover < count && hover != chosen) {
+            ink_->SetColor(Color(look_->plane1));
+            FillShape(cells_[hover].at, cellRadius_, ink_.get());
+        }
+        if (chosen >= 0 && chosen < count) {
+            const auto& at = cells_[chosen].at;
+            ink_->SetColor(Color(look_->selected));
+            FillShape(at, cellRadius_, ink_.get());
+            ink_->SetColor(Color(ring_));
+            StrokeShape(Grown(at, -kRing / 2), cellRadius_ - kRing / 2, ink_.get(), kRing);
+        }
+        for (int i = 0; i < count; i++) {
             if (Previews()) {
-                brush->SetColor(Color(look_.accent));
-                StrokeShape(Grown(cell, -kRing / 2), cellRadius_ - 1, brush.get(), kRing);
+                DrawPreview(i);
+                continue;
             }
-        } else if (index == selected_ || index == hover_) {
-            // The chosen window: a fill and an accent outline all round, as Bloom marks
-            // what is on.
-            brush->SetColor(Color(index == selected_ ? look_.selected : look_.hover));
-            FillShape(cell, cellRadius_, brush.get());
-            if (index == selected_) {
-                float in = kRing / 2;
-                brush->SetColor(Color(look_.accent));
-                StrokeShape({cell.left + in, cell.top + in, cell.right - in, cell.bottom - in},
-                            cellRadius_ - in, brush.get(), kRing);
+            const Entry& e = entries_[first_ + i];
+            const Cell& cell = cells_[i];
+            DrawIcon(e.icon.get(), cell.picture);
+            if (options_.titles == Titles::all) {
+                float top = cell.picture.bottom + kIconNameGap;
+                DrawName(e, nullptr,
+                         {cell.at.left + kIconNameInset, top, cell.at.right - kIconNameInset, top + NameHeight()}, true,
+                         NameInk(i == chosen));
             }
         }
-        if (Previews()) {
-            DrawPreview(i, brush.get());
-            continue;
-        }
-        float left = (cell.left + cell.right - icon) / 2, top = cell.top + spacing.itemPad;
-        DrawIcon(e.icon.get(), {left, top, left + icon, top + icon});
-        if (options_.titles == Titles::all) {
-            brush->SetColor(Color(look_.text));
-            float y = top + icon + kTitleGap;
-            D2D1_RECT_F line{cell.left + 6, y, cell.right - 6, y + line_};
-            target_->DrawText(e.title.c_str(), static_cast<UINT32>(e.title.size()), font_.get(),
-                              &line, brush.get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        if (under_ > 0) {
+            const Entry& e = entries_[selected_];
+            float inset = look_->corner.sheet;
+            DrawName(e, Previews() ? e.icon.get() : nullptr, {inset, under_, width_ - inset, under_ + NameHeight()},
+                     true, look_->text);
         }
     }
-    if (!Previews() && options_.titles == Titles::selected) {
-        const auto& title = entries_[selected_].title;
-        float y = height_ - padY_ - line_ - spacing.nameDrop;
-        brush->SetColor(Color(look_.text));
-        D2D1_RECT_F line{padX_ + 8, y, width_ - padX_ - 8, y + line_};
-        target_->DrawText(title.c_str(), static_cast<UINT32>(title.size()), font_.get(), &line,
-                          brush.get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
-    }
-    if (target_->EndDraw() == D2DERR_RECREATE_TARGET) {
-        // A software target should never lose its device; drop the icons drawn on it.
-        for (auto& e : entries_) e.icon = e.big = nullptr;
-        icons_.clear();
-    }
+    HRESULT ended = target_->EndDraw();
+    return ink_ && ground_ ? ended : D2DERR_RECREATE_TARGET;  // without its brushes nothing was drawn
 }
 
-// Makes everything for one opening and shows the panel once painted, without activating it.
-bool Switcher::Open() {
-    BloomLook bloom = CurrentBloomLook();
-    dew_ = bloom.dew;
-    see_ = bloom.see;
-    if (DarkTheme(options_.theme)) {
-        look_ = dew_ ? kDewDark : kDark;
-    } else {
-        look_ = dew_ ? kDewLight : kLight;
-    }
-    look_.accent = look_.dark ? bloom.accent.dark : bloom.accent.light;
+// Lays the panel out for the windows listed: its look, its monitor and its place there. Makes nothing.
+RECT Switcher::Plan() {
+    Dress(CurrentBloomLook(options_.look), DarkTheme(options_.theme));
     HMONITOR monitor = GetAltTabTargetMonitor();
     if (!monitor) monitor = MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY);
     monitor_ = monitor;
-    RECT r = Layout(monitor);
+    return Layout(monitor);
+}
+
+// Makes everything for one opening and shows the panel once painted, without activating it.
+bool Switcher::Open(Parts& parts) {
+    RECT r = Plan();
     PlaceCells();
+    iconWait_ = kIconWaitAll;
     if (!Make()) return false;
     // Buffered painting for this opening only: uxtheme keeps the thread's buffer, as large
     // as the panel, until it is let go, which Close does on every way out of an opening.
@@ -1747,28 +1803,34 @@ bool Switcher::Open() {
     BOOL cloak = TRUE;
     DwmSetWindowAttribute(hwnd_, DWMWA_CLOAK, &cloak, sizeof(cloak));
     ShowWindow(hwnd_, SW_SHOWNA);
+    parts.Done(L"make");
     UpdateWindow(hwnd_);
-    // Painted: out at once, before it is made active, which waits on a busy front window.
+    parts.Done(L"draw");
+    // Painted: out at once, before it is made active, which may wait on a busy front window.
     // Window previews first take a frame of DWM's, else their boxes would show empty for one.
     GdiFlush();
     if (!thumbnails_.empty()) DwmFlush();
     cloak = FALSE;
     DwmSetWindowAttribute(hwnd_, DWMWA_CLOAK, &cloak, sizeof(cloak));
-    // A click let in while the first frame's icons loaded may have closed it already.
+    parts.Done(L"frame");
+    // A click let in while the first frame's icons loaded may have closed it already, or a target
+    // that would not draw it.
     if (!hwnd_) return false;
-    // 이슬: the glass and the shadow follow the panel's first frame, which costs what the
-    // default style's does that way. The panel is solid until its glass is there (kFrosted).
-    if (dew_) {
-        ShowGlass();
-        ShowShadow();
-    }
+    // The glass and the shadow follow the panel's first frame, which so waits for neither. The
+    // panel is solid until its glass is there (kFrosted).
+    ShowGlass();
+    ShowShadow();
+    parts.Done(L"glass");
     return true;
 }
 
 void Switcher::Start(bool back, bool win) {
     if (hwnd_) return;
+    Parts parts;
+    parts.Done(L"wait");
     options_ = CurrentOptions();
     entries_ = ListWindows(win, nullptr);
+    parts.Done(L"list");
     if (entries_.empty()) {
         g_active = false;
         return;
@@ -1783,22 +1845,29 @@ void Switcher::Start(bool back, bool win) {
 
     // Alt already up: a quick Alt+Tab switches without making anything.
     if (GetAsyncKeyState(VK_MENU) >= 0) {
-        Activate(entries_[selected_].hwnd, true);
+        if (TakeWaiting()) Activate(entries_[selected_].hwnd, true);
+        parts.Done(L"switch");
         Close();
         return;
     }
-    if (!Open()) {
+    if (!Open(parts)) {
         Close();
         return;
     }
     // Active, as Windows' switcher is, so that it closes when another window takes over.
     Activate(hwnd_, false);
-    SetTimer(hwnd_, kAltTimer, 50, nullptr);
+    parts.Done(L"front");
+    if (hwnd_) SetTimer(hwnd_, kAltTimer, 50, nullptr);
+}
+
+// The entry `delta` on from the chosen one, round the list's ends.
+int Switcher::Stepped(int delta) const {
+    int n = static_cast<int>(entries_.size());
+    return ((selected_ + delta) % n + n) % n;
 }
 
 void Switcher::Step(int delta) {
-    int n = static_cast<int>(entries_.size());
-    selected_ = ((selected_ + delta) % n + n) % n;
+    selected_ = Stepped(delta);
     if (selected_ < first_ || selected_ >= first_ + static_cast<int>(cells_.size())) {
         PlaceCells();
         ShowThumbnails();  // the new page's windows
@@ -1809,9 +1878,12 @@ void Switcher::Step(int delta) {
 
 // index < 0: the selected one.
 void Switcher::Commit(int index) {
+    Parts parts;
+    parts.Done(L"wait");
     HWND target = entries_[index < 0 ? selected_ : index].hwnd;
     switching_ = true;
     if (IsWindow(target)) Activate(target, true);
+    parts.Done(L"switch");
     Close();
 }
 
@@ -1834,13 +1906,14 @@ void Switcher::Close() {
     button_ = nullptr;
     buttonHot_ = false;
     hover_ = -1;
+    press_ = {};
     std::vector<HWND>().swap(closing_);
     Free();
     // With the window and the target that drew through it gone nothing paints: the
     // thread's paint buffer goes now, not with the thread.
     if (std::exchange(buffered_, false)) BufferedPaintUnInit();
     std::vector<Entry>().swap(entries_);
-    std::vector<D2D1_RECT_F>().swap(cells_);
+    std::vector<Cell>().swap(cells_);
     monitor_ = nullptr;
     before_ = nullptr;
     switching_ = false;
@@ -1858,7 +1931,7 @@ int Switcher::HitTest(POINT pt) const {
     float scale = dpi_ / 96;
     float x = pt.x / scale, y = pt.y / scale;
     for (size_t i = 0; i < cells_.size(); i++) {
-        const auto& c = cells_[i];
+        const D2D1_RECT_F& c = cells_[i].at;
         if (x >= c.left && x < c.right && y >= c.top && y < c.bottom) {
             return first_ + static_cast<int>(i);
         }
@@ -1866,20 +1939,35 @@ int Switcher::HitTest(POINT pt) const {
     return -1;
 }
 
-// ---- 이슬's glass and shadow ------------------------------------------------------------
+// pt in client pixels.
+Switcher::Press Switcher::PressAt(POINT pt, bool right) const {
+    int hit = HitTest(pt);
+    if (hit < 0) return {};
+    return {entries_[hit].hwnd, OnButton(hit, pt), right};
+}
 
-// 이슬: the glass right under the panel, where Bloom's glass is on (pill.glass, Windows'
+// A mouse button came up at pt: what it clicked, which is what it went down on, or nothing when
+// it went down elsewhere. A step to another page may have moved another window under a mouse that
+// did not move.
+Switcher::Press Switcher::Released(POINT pt, bool right) {
+    Press now = PressAt(pt, right);
+    return std::exchange(press_, {}) == now ? now : Press{};
+}
+
+// ---- the glass and the shadow -----------------------------------------------------------
+
+// The glass right under the panel, where Bloom's glass is on (pill.glass, Windows'
 // transparency effects) and Windows draws one. Without it the panel stays solid.
 void Switcher::ShowGlass() {
     if (!hwnd_ || !glass_ || WindowsBuild() < kGlassBuild) return;
     if (!frost_.Show(hwnd_, kClassName, reinterpret_cast<HINSTANCE>(&__ImageBase), kFrosted,
-                     kDewRadius * dpi_ / 96, look_.dark, see_) &&
+                     look_->corner.sheet * dpi_ / 96, seeThrough_) &&
         std::exchange(frosted_, false)) {
         InvalidateRect(hwnd_, nullptr, FALSE);
     }
 }
 
-// 이슬: the glass right under the panel and the shadow right under the glass.
+// The glass right under the panel and the shadow right under the glass.
 void Switcher::Stack() {
     HWND above = hwnd_;
     for (HWND w : {frost_.Window(), shadow_}) {
@@ -1889,19 +1977,37 @@ void Switcher::Stack() {
     }
 }
 
-// 이슬: the panel's shadows and the dark line round it, on a window of their own under
-// the panel's and its glass's that the mouse goes through. The panel's window stays the
-// size of the panel that way, so a click beside the panel still lands on what is there.
-// The shadow is drawn once for a panel's size and handed to the window; nothing of it is
-// kept here.
+// How many pixels past the panel's sides its shadows reach.
+int Switcher::ShadowRoom() const {
+    float room = 0;
+    for (const bloom::Cast& c : {look_->wide, look_->foot}) room = std::max(room, c.down + c.blur + c.spread);
+    return static_cast<int>(std::ceil(room * dpi_ / 96));
+}
+
+// The panel's shadows alone, `room` DIPs into the target: nothing where the panel is, so that
+// its glass does not blur them in, but for the pixel under its smoothed edge.
+HRESULT Switcher::DrawPanelShadow(float room) {
+    com_ptr<ID2D1SolidColorBrush> none;
+    if (HRESULT made = target_->CreateSolidColorBrush(Color(0), none.put()); FAILED(made)) return made;
+    D2D1_RECT_F r{room, room, room + width_, room + height_};
+    float radius = look_->corner.sheet;
+    target_->BeginDraw();
+    target_->Clear(Color(0));
+    DrawShadow(r, radius, look_->wide);
+    DrawShadow(r, radius, look_->foot);
+    Replace(Grown(r, -1), radius - 1, none.get());
+    return target_->EndDraw();
+}
+
+// The panel's shadows, on a window of their own under the panel's and its glass's that the
+// mouse goes through. The panel's window stays the size of the panel that way, so a click
+// beside the panel still lands on what is there. They are drawn once for a panel's size and
+// handed to the window; nothing of them is kept here.
 void Switcher::ShowShadow() {
     if (!hwnd_ || !target_ || !context_) return;
-    const Dew& glass = DewGlass();
-    float scale = dpi_ / 96;
     RECT panel{};
     GetWindowRect(hwnd_, &panel);
-    // Room round the panel for the deeper shadow, in whole pixels.
-    int room = static_cast<int>(std::ceil((glass.deep.drop + glass.deep.blur) * scale));
+    int room = ShadowRoom();
     int w = panel.right - panel.left + 2 * room, h = panel.bottom - panel.top + 2 * room;
     if (!shadow_) {
         shadow_ = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW |
@@ -1919,21 +2025,9 @@ void Switcher::ShowShadow() {
     if (dib) {
         HGDIOBJ old = SelectObject(dc, dib);
         RECT rc{0, 0, w, h};
-        com_ptr<ID2D1SolidColorBrush> brush;
-        if (SUCCEEDED(target_->BindDC(dc, &rc)) &&
-            SUCCEEDED(target_->CreateSolidColorBrush(Color(glass.edge), brush.put()))) {
-            float at = room / scale;
-            D2D1_RECT_F r{at, at, at + width_, at + height_};
-            target_->BeginDraw();
-            target_->Clear(Color(0));
-            DrawShadow(r, kDewRadius, glass.deep);
-            DrawShadow(r, kDewRadius, glass.close);
-            // The line is the pixel outside the panel; drawn as far in again, it also lies
-            // under the panel's smoothed edge, and all further in is cleared.
-            brush->SetColor(Color(glass.edge));
-            StrokeShape(r, kDewRadius, brush.get(), 2.f);
-            Replace(Grown(r, -1.f), kDewRadius - 1, 0, brush.get());
-            target_->EndDraw();
+        if (!DrawInto(dc, rc, [&] { return DrawPanelShadow(room * 96 / dpi_); })) {
+            PostMessageW(hwnd_, kGiveUp, 0, 0);
+        } else {
             GdiFlush();
             POINT to{panel.left - room, panel.top - room}, from{};
             SIZE extent{w, h};
@@ -1983,41 +2077,42 @@ void Switcher::HoverAtCursor() {
     Hover(pt, true);
 }
 
-// A cell's close button, in DIPs: at the right end of a preview's title row, else in the
-// cell's top right corner, over a preview's thumbnail where it has no title row.
-D2D1_ELLIPSE Switcher::ButtonAt(const D2D1_RECT_F& cell) const {
-    if (Previews() && options_.titles != Titles::none) {
-        float r = (TitleRow() - 4) / 2;
-        return {{cell.right - kPreviewPad - r, cell.top + kPreviewPad + TitleRow() / 2}, r, r};
-    }
-    float r = kButtonSizes[options_.size] / 2;
-    float in = (Previews() ? kPreviewPad : 0) + kButtonInset;
-    return {{cell.right - in - r, cell.top + in + r}, r, r};
+// A cell's close button, in DIPs: in the top right corner of an icon's cell or of a preview's box.
+D2D1_RECT_F Switcher::ButtonAt(size_t cell) const {
+    const D2D1_RECT_F& in = Previews() ? cells_[cell].picture : cells_[cell].at;
+    float side = (Previews() ? kPreviewButton : kIconButton)[options_.size];
+    float inset = Previews() ? kPreviewButtonInset : kButtonInset;
+    return {in.right - inset - side, in.top + inset, in.right - inset, in.top + inset + side};
 }
 
-// pt in client pixels; the button takes a little more than it shows.
+// pt in client pixels; the button takes a little more than it shows, round its corners too.
 bool Switcher::OnButton(int index, POINT pt) const {
     int i = index - first_;
     if (i < 0 || i >= static_cast<int>(cells_.size())) return false;
-    D2D1_ELLIPSE b = ButtonAt(cells_[i]);
-    float scale = dpi_ / 96, r = b.radiusX + kButtonGrace;
-    float dx = pt.x / scale - b.point.x, dy = pt.y / scale - b.point.y;
-    return dx * dx + dy * dy <= r * r;
+    const D2D1_RECT_F b = ButtonAt(i);
+    float half = (b.right - b.left) / 2, corner = bloom::Corner(*look_, 2 * half), scale = dpi_ / 96;
+    float dx = std::abs(pt.x / scale - b.left - half) - (half - corner);
+    float dy = std::abs(pt.y / scale - b.top - half) - (half - corner);
+    return std::hypot(std::max(dx, 0.f), std::max(dy, 0.f)) <= corner + kButtonGrace;
 }
 
-// A round button with a cross: Bloom's button color and edge, red with a white cross while
-// the mouse is on it, as for anything that cannot be undone.
-void Switcher::DrawButton(D2D1_POINT_2F center, float radius, bool hot) {
+// A cross on Bloom's button, made solid as it lies on a picture of any color, with an edge of its
+// cross's color, and red while the mouse is on it, as for anything that cannot be undone.
+void Switcher::DrawButton(const D2D1_RECT_F& at, bool hot) {
+    constexpr double kEdge = 0.15;
     com_ptr<ID2D1SolidColorBrush> brush;
-    target_->CreateSolidColorBrush(Color(hot ? look_.danger : look_.button), brush.put());
+    uint32_t fill = hot ? look_->dangerFill : bloom::Over(bloom::At(look_->control.fill, 0.5), look_->solid.top);
+    target_->CreateSolidColorBrush(Color(fill), brush.put());
     if (!brush) return;
-    target_->FillEllipse({center, radius, radius}, brush.get());
+    const float half = (at.right - at.left) / 2, corner = bloom::Corner(*look_, 2 * half);
+    target_->FillRoundedRectangle({at, corner, corner}, brush.get());
     if (!hot) {
-        brush->SetColor(Color(look_.edge));
-        target_->DrawEllipse({center, radius - 0.5f, radius - 0.5f}, brush.get(), 1.f);
+        brush->SetColor(Color(bloom::Faded(look_->text, kEdge)));
+        target_->DrawRoundedRectangle({Grown(at, -0.5f), corner - 0.5f, corner - 0.5f}, brush.get(), 1.f);
     }
-    brush->SetColor(Color(hot ? kDangerInk : look_.text));
-    float a = radius * kCrossArm;
+    brush->SetColor(Color(hot ? look_->dangerInk : look_->text));
+    const D2D1_POINT_2F center{at.left + half, at.top + half};
+    float a = half * kCrossArm;
     target_->DrawLine({center.x - a, center.y - a}, {center.x + a, center.y + a}, brush.get(),
                       kCrossWidth, round_.get());
     target_->DrawLine({center.x - a, center.y + a}, {center.x + a, center.y - a}, brush.get(),
@@ -2034,12 +2129,12 @@ void Switcher::ShowButton() {
         if (button_) ShowWindow(button_, SW_HIDE);
         return;
     }
-    D2D1_ELLIPSE b = ButtonAt(cells_[i]);
+    const D2D1_RECT_F b = ButtonAt(i);
     float scale = dpi_ / 96;
     // The button's square in pixels, with a pixel to spare all round for its smoothed edge.
-    int x = static_cast<int>(std::floor((b.point.x - b.radiusX) * scale)) - 1;
-    int y = static_cast<int>(std::floor((b.point.y - b.radiusY) * scale)) - 1;
-    int size = static_cast<int>(std::ceil(2 * b.radiusX * scale)) + 3;
+    int x = static_cast<int>(std::floor(b.left * scale)) - 1;
+    int y = static_cast<int>(std::floor(b.top * scale)) - 1;
+    int size = static_cast<int>(std::ceil((b.right - b.left) * scale)) + 3;
     if (!button_) {
         button_ = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW |
                                       WS_EX_NOACTIVATE | WS_EX_TOPMOST,
@@ -2070,11 +2165,15 @@ void Switcher::ShowButton() {
     if (buttonDib_) {
         HDC dc = buttonDc_;
         RECT rc{0, 0, size, size};
-        if (SUCCEEDED(target_->BindDC(dc, &rc))) {
+        auto draw = [&] {
             target_->BeginDraw();
             target_->Clear(Color(0));
-            DrawButton({b.point.x - x / scale, b.point.y - y / scale}, b.radiusX, buttonHot_);
-            target_->EndDraw();
+            DrawButton({b.left - x / scale, b.top - y / scale, b.right - x / scale, b.bottom - y / scale}, buttonHot_);
+            return target_->EndDraw();
+        };
+        if (!DrawInto(dc, rc, draw)) {
+            PostMessageW(hwnd_, kGiveUp, 0, 0);
+        } else {
             GdiFlush();
             POINT at{x, y}, from{};
             ClientToScreen(hwnd_, &at);
@@ -2097,7 +2196,7 @@ void Switcher::CloseWindowAt(int index) {
     if (!PostMessageW(w, WM_SYSCOMMAND, SC_CLOSE, 0)) return;
     if (std::find(closing_.begin(), closing_.end(), w) == closing_.end()) closing_.push_back(w);
     closingSince_ = GetTickCount64();
-    SetTimer(hwnd_, kCloseTimer, kCloseCheckMs, nullptr);
+    if (hwnd_) SetTimer(hwnd_, kCloseTimer, kCloseCheckMs, nullptr);  // no panel yet: none to take it off (TakeWaiting)
 }
 
 // Takes the windows that closed (or hid, as programs that stay in the tray do) off the
@@ -2141,12 +2240,13 @@ void Switcher::DropClosed() {
 // both threads only wait for messages.
 HANDLE g_uiThread, g_hookThread;
 DWORD g_uiThreadId, g_hookThreadId;
-HANDLE g_ready;
+std::atomic<bool> g_stopping;
+constexpr DWORD kThreadWaitMs = 5000;
 // The switcher thread's message-only window, there from before the hook starts until the
 // thread ends. Messages go to it rather than to the thread: a modal loop on that thread
 // (the shell calls in IconFor) hands window messages on but drops thread messages, which
 // would lose an Esc, a Delete or the stop.
-HWND g_uiWindow;
+std::atomic<HWND> g_uiWindow;
 constexpr wchar_t kQueueClassName[] = L"AltTabPerMonitor.Queue";
 
 // To the thread itself only when its window could not be made.
@@ -2156,12 +2256,42 @@ bool Post(UINT msg, WPARAM wp = 0, LPARAM lp = 0) {
     return id && PostThreadMessageW(id, msg, wp, lp);
 }
 
+// Applies the keys pressed while the windows were listed, when Alt is up again before a panel is made. The hook posts a
+// key before Windows counts it, so once Alt reads as up all that was pressed before it is in the queue. They count in
+// their order up to the one that takes the choice: Alt itself, unless the hook missed it. False after Escape, when
+// nothing is chosen.
+bool Switcher::TakeWaiting() {
+    MSG msg;
+    HWND from = g_uiWindow;
+    if (!from) from = reinterpret_cast<HWND>(-1);  // the thread's own messages, as Post sends
+    while (PeekMessageW(&msg, from, kStep, kClose, PM_REMOVE)) {
+        switch (msg.message) {
+            case kStep:
+                if (msg.lParam & 1) Plan();  // for the columns a row has
+                selected_ = Stepped(static_cast<int>(msg.wParam) * ((msg.lParam & 1) ? cols_ : 1));
+                break;
+            case kCommit:
+                return true;
+            case kCancel:
+                return false;
+            case kClose:
+                CloseSelected();
+                break;
+            case WM_QUIT:  // comes whatever is asked for, and is for the thread's own loop
+                PostQuitMessage(0);
+                return false;
+        }
+    }
+    return true;
+}
+
 bool Down(int vk) {
     return GetAsyncKeyState(vk) < 0;
 }
 
 // Takes a key for the switcher (true) or lets it through.
 bool OnKey(WPARAM msg, const KBDLLHOOKSTRUCT& k) {
+    if (g_stopping) return false;
     bool down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
     if (k.vkCode == VK_TAB && down) {
         if (!g_active) {
@@ -2224,21 +2354,27 @@ LRESULT CALLBACK KeyboardHook(int code, WPARAM wp, LPARAM lp) {
     return CallNextHookEx(nullptr, code, wp, lp);
 }
 
-DWORD WINAPI HookThread(void*) {
+DWORD WINAPI HookThread(void* signal) {
+    winrt::handle ready{signal};
+    if (g_stopping) return 0;
     HHOOK hook = SetWindowsHookExW(WH_KEYBOARD_LL, KeyboardHook,
                                    reinterpret_cast<HINSTANCE>(&__ImageBase), 0);
-    if (!hook) Wh_Log(L"keyboard hook failed: %u", GetLastError());
+    if (!hook) {
+        Wh_Log(L"keyboard hook failed: %u", GetLastError());
+        return 1;
+    }
     MSG msg;
     PeekMessageW(&msg, nullptr, 0, 0, PM_NOREMOVE);  // the queue Stop posts to
-    SetEvent(g_ready);
-    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+    SetEvent(ready.get());
+    ready.close();
+    while (!g_stopping && GetMessageW(&msg, nullptr, 0, 0) > 0) {
     }
     if (hook) UnhookWindowsHookEx(hook);
     return 0;
 }
 
 // The switcher's messages, from its window or, without one, the thread's queue.
-void OnUiMessage(Switcher& switcher, UINT msg, WPARAM wp, LPARAM lp) {
+void OnUiMessage(Switcher& switcher, UINT msg, WPARAM wp, LPARAM lp) try {
     switch (msg) {
         case kStart:
             switcher.Start(wp != 0, lp != 0);
@@ -2266,6 +2402,9 @@ void OnUiMessage(Switcher& switcher, UINT msg, WPARAM wp, LPARAM lp) {
             if (switcher.IsOpen()) switcher.CloseSelected();
             break;
     }
+} catch (...) {
+    switcher.Close();
+    Wh_Log(L"switcher message %u failed", msg);
 }
 
 LRESULT CALLBACK QueueProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -2287,7 +2426,9 @@ LRESULT CALLBACK QueueProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
-DWORD WINAPI UiThread(void*) {
+DWORD WINAPI UiThread(void* signal) {
+    winrt::handle ready{signal};
+    if (g_stopping) return 0;
     SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     Switcher switcher;
@@ -2311,8 +2452,9 @@ DWORD WINAPI UiThread(void*) {
     if (!g_uiWindow) Wh_Log(L"message window failed: %u", GetLastError());
     MSG msg;
     PeekMessageW(&msg, nullptr, 0, 0, PM_NOREMOVE);  // the queue the hook posts to
-    SetEvent(g_ready);
-    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+    SetEvent(ready.get());
+    ready.close();
+    while (!g_stopping && GetMessageW(&msg, nullptr, 0, 0) > 0) {
         if (msg.hwnd) {
             DispatchMessageW(&msg);
             continue;
@@ -2320,7 +2462,7 @@ DWORD WINAPI UiThread(void*) {
         if (msg.message == kStopUi) break;
         OnUiMessage(switcher, msg.message, msg.wParam, msg.lParam);
     }
-    if (HWND w = std::exchange(g_uiWindow, nullptr)) DestroyWindow(w);
+    if (HWND w = g_uiWindow.exchange(nullptr)) DestroyWindow(w);
     for (HWINEVENTHOOK h : events) {
         if (h) UnhookWinEvent(h);
     }
@@ -2333,44 +2475,67 @@ DWORD WINAPI UiThread(void*) {
     return 0;
 }
 
-// Starts a thread and waits until its message queue is there.
-HANDLE StartThread(LPTHREAD_START_ROUTINE proc, DWORD* id) {
-    g_ready = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    HANDLE thread = CreateThread(nullptr, 0, proc, nullptr, 0, id);
-    if (thread) WaitForSingleObject(g_ready, 5000);
-    CloseHandle(g_ready);
-    g_ready = nullptr;
-    return thread;
+// Starts a thread and waits until its message queue is there. It goes ahead of whatever keeps the processors
+// busy: every key pressed on the PC waits for the hook to let it through. Both threads do, as a key goes from one to
+// the other, and each runs only for the moment a key or a window's change takes.
+bool StartThread(LPTHREAD_START_ROUTINE proc, HANDLE& thread, DWORD& id) {
+    // Each thread owns its signal, even if the caller times out before the thread starts.
+    winrt::handle ready{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
+    HANDLE signal = nullptr;
+    if (!ready ||
+        !DuplicateHandle(GetCurrentProcess(), ready.get(), GetCurrentProcess(), &signal, EVENT_MODIFY_STATE, FALSE, 0))
+        return false;
+    thread = CreateThread(nullptr, 0, proc, signal, 0, &id);
+    if (!thread) {
+        CloseHandle(signal);
+        return false;
+    }
+    SetThreadPriority(thread, THREAD_PRIORITY_TIME_CRITICAL);
+    HANDLE waits[] = {ready.get(), thread};
+    return WaitForMultipleObjects(2, waits, FALSE, kThreadWaitMs) == WAIT_OBJECT_0;
 }
 
-void StopThread(HANDLE& thread, DWORD& id, UINT quit, HWND window = nullptr) {
-    if (!thread) return;
-    if (!window || !PostMessageW(window, quit, 0, 0)) PostThreadMessageW(id, quit, 0, 0);
-    WaitForSingleObject(thread, 5000);
-    CloseHandle(thread);
-    thread = nullptr;
-    id = 0;
-}
-
-void Stop() {
-    StopThread(g_hookThread, g_hookThreadId, WM_QUIT);
-    StopThread(g_uiThread, g_uiThreadId, kStopUi, g_uiWindow);
+// Ask both queues first, then wait once. A thread late to make its queue sees
+// g_stopping before it waits. Never start another pair over one still on its way out.
+bool Stop() {
+    g_stopping = true;
+    HANDLE threads[2];
+    DWORD n = 0;
+    if (g_hookThread) {
+        threads[n++] = g_hookThread;
+        if (WaitForSingleObject(g_hookThread, 0) == WAIT_TIMEOUT) PostThreadMessageW(g_hookThreadId, WM_QUIT, 0, 0);
+    }
+    if (g_uiThread) {
+        threads[n++] = g_uiThread;
+        if (WaitForSingleObject(g_uiThread, 0) == WAIT_TIMEOUT) {
+            HWND window = g_uiWindow;
+            if (!window || !PostMessageW(window, kStopUi, 0, 0)) PostThreadMessageW(g_uiThreadId, kStopUi, 0, 0);
+        }
+    }
+    if (n && WaitForMultipleObjects(n, threads, TRUE, kThreadWaitMs) != WAIT_OBJECT_0) {
+        Wh_Log(L"switcher still stopping");
+        return false;
+    }
+    for (DWORD i = 0; i < n; ++i) CloseHandle(threads[i]);
+    g_hookThread = g_uiThread = nullptr;
+    g_hookThreadId = g_uiThreadId = 0;
+    return true;
 }
 
 void Start() {
-    if (g_uiThread) return;
-    DWORD id = 0;
-    g_uiThread = StartThread(UiThread, &id);
-    g_uiThreadId = g_uiThread ? id : 0;
-    if (g_uiThread) g_hookThread = StartThread(HookThread, &g_hookThreadId);
+    if (g_uiThread && (!g_stopping || !Stop())) return;
+    g_stopping = false;
+    if (!StartThread(UiThread, g_uiThread, g_uiThreadId) || !StartThread(HookThread, g_hookThread, g_hookThreadId))
+        Stop();
 }
 
 // Runs the switcher while the settings ask for it.
 void Apply() {
     Options o = ReadOptions();
-    AcquireSRWLockExclusive(&g_optionsLock);
-    g_options = o;
-    ReleaseSRWLockExclusive(&g_optionsLock);
+    {
+        std::lock_guard lock(g_optionsLock);
+        g_options = o;
+    }
     if (o.style != Style::windows) {
         Start();
     } else {
@@ -2397,7 +2562,7 @@ BOOL Wh_ModInit() {
 }
 
 void Wh_ModUninit() {
-    sw::Stop();
+    if (!sw::Stop()) throw winrt::hresult_error(HRESULT_FROM_WIN32(ERROR_TIMEOUT));
 }
 
 void Wh_ModSettingsChanged() {
