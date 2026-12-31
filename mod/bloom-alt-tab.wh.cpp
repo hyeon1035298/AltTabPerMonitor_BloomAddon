@@ -1830,6 +1830,8 @@ RECT Switcher::Plan() {
     return Layout(monitor);
 }
 
+void FreshInput();
+
 // Makes everything for one opening and shows the panel once painted, without activating it.
 bool Switcher::Open(Parts& parts) {
     RECT r = Plan();
@@ -1846,6 +1848,7 @@ bool Switcher::Open(Parts& parts) {
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     wc.lpszClassName = kClassName;
     RegisterClassExW(&wc);  // fails harmlessly when it is there from the last opening
+    FreshInput();
     hwnd_ = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, kClassName, L"", WS_POPUP, r.left,
                             r.top, r.right - r.left, r.bottom - r.top, nullptr, nullptr, module,
                             this);
@@ -2317,6 +2320,15 @@ bool Post(UINT msg, WPARAM wp = 0, LPARAM lp = 0) {
     if (HWND w = g_uiWindow) return PostMessageW(w, msg, wp, lp);
     DWORD id = g_uiThreadId;
     return id && PostThreadMessageW(id, msg, wp, lp);
+}
+
+// While Alt is held, Windows can lose the mouse of a thread whose topmost window comes to the front and goes again
+// (about once in a hundred, Windows 11 26300): from then on no window of that thread gets a mouse message. The fault
+// lies in the thread's input, and a thread that joins another's and leaves it gets a new one. The hook thread has no
+// window that this could touch.
+void FreshInput() {
+    const DWORD me = GetCurrentThreadId(), other = g_hookThreadId;
+    if (other && AttachThreadInput(me, other, TRUE)) AttachThreadInput(me, other, FALSE);
 }
 
 // Applies the keys pressed while the windows were listed, when Alt is up again before a panel is made. The hook posts a
